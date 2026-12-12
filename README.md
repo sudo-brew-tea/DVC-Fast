@@ -17,6 +17,18 @@
 
 ---
 
+## Origin & Name Meaning
+
+- **D** = **Discord**
+- **VC** = **Voice Chat / Voice Channel**
+- **Fast** = **Fast Deployment**
+
+This project originated roughly **7,000 hours** before its `v1.0.0` release, born out of an early experiment to keep long-running cloud browser sessions active for Discord voice-channel hours. Running full Windows cloud servers turned out to be far too expensive, whereas a tuned lightweight Linux GUI environment (starting from a single-shot command snippet with a 5 GB swap file) made it possible to achieve the same workflow smoothly on an entry-level **USD 5–6/month** Linux VPS.
+
+Over time, that rough one-off command evolved into reusable shell scripts, and eventually into this automated open-source project. Today, `DVC-Fast` is intentionally designed as a **clean, general-purpose lightweight Linux remote desktop deployment and management tool**—it contains **no automated login, bot, or unattended voice-joining scripts**, and all browser or desktop actions are performed manually by the user.
+
+---
+
 ## Key Features
 
 - **Pure Terminal Interactive Menu**: Zero external TUI package dependencies—works over any SSH client, with full `--non-interactive` and `--dry-run` support for scripted deployment.
