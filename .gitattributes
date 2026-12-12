@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.sh text eol=lf
+bin/dvc-fast text eol=lf
+docker/Dockerfile text eol=lf
+docker/entrypoint.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf

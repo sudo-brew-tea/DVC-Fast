@@ -1,0 +1,7 @@
+# ShellCheck project configuration
+shell=bash
+enable=avoid-nullary-conditions
+source-path=SCRIPTDIR
+external-sources=true
+# Shared globals in lib/*.sh are consumed across sourced modules
+disable=SC2034

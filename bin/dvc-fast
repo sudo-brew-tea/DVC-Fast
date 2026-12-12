@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# DVC-Fast Day-2 Management CLI & Interactive Menu (/usr/local/bin/dvc-fast)
+# ==============================================================================
+set -euo pipefail
+
+# Resolve real script directory even when called via /usr/local/bin/dvc-fast symlink
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+BASE_DIR="$(cd "$(dirname "${SELF_PATH}")/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "${BASE_DIR}/lib/common.sh"
+# shellcheck source=../lib/tui.sh
+source "${BASE_DIR}/lib/tui.sh"
+# shellcheck source=../lib/user.sh
+source "${BASE_DIR}/lib/user.sh"
+# shellcheck source=../lib/desktop.sh
+source "${BASE_DIR}/lib/desktop.sh"
+# shellcheck source=../lib/conn_xrdp.sh
+source "${BASE_DIR}/lib/conn_xrdp.sh"
+# shellcheck source=../lib/conn_vnc.sh
+source "${BASE_DIR}/lib/conn_vnc.sh"
+# shellcheck source=../lib/conn_web.sh
+source "${BASE_DIR}/lib/conn_web.sh"
+# shellcheck source=../lib/docker_mode.sh
+source "${BASE_DIR}/lib/docker_mode.sh"
+# shellcheck source=../lib/firewall.sh
+source "${BASE_DIR}/lib/firewall.sh"
+# shellcheck source=../lib/verify.sh
+source "${BASE_DIR}/lib/verify.sh"
+# shellcheck source=../lib/uninstall.sh
+source "${BASE_DIR}/lib/uninstall.sh"
+
+ensure_deployed() {
+    if ! load_config; then
+        die "找不到 DVC-Fast 設定檔 (${DVC_CONFIG_FILE})，請先執行 sudo bash ${BASE_DIR}/install.sh 完成部署。"
+    fi
+}
+
+cmd_status() {
+    ensure_deployed
+    print_connection_info ""
+    log_step "即時服務與監聽狀態"
+    if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+        docker ps --filter "name=^dvc-fast$" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
+    else
+        case "${CONN_MODE}" in
+            xrdp) systemctl --no-pager -l status xrdp xrdp-sesman | head -n 25 || true ;;
+            vnc)  systemctl --no-pager -l status dvc-vnc.service | head -n 20 || true ;;
+            web)  systemctl --no-pager -l status dvc-vnc.service dvc-novnc.service | head -n 25 || true ;;
+        esac
+    fi
+
+    local ss_out
+    ss_out="$(ss -H -ltnp 2>/dev/null || true)"
+    printf "\n%b監聽連接埠 (%s)：%b\n" "${C_BOLD}" "${PORT}" "${C_NC}"
+    awk -v p=":${PORT}$" '$4 ~ p {print "  " $0}' <<< "${ss_out}"
+}
+
+cmd_restart() {
+    require_root
+    ensure_deployed
+    log_step "正在重新啟動 DVC-Fast 服務 (${DEPLOY_MODE} / ${CONN_MODE})"
+
+    if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+        docker compose -f "${DVC_DOCKER_DIR}/docker-compose.yml" restart
+    else
+        case "${CONN_MODE}" in
+            xrdp) systemctl restart xrdp-sesman xrdp ;;
+            vnc)  systemctl restart dvc-vnc.service ;;
+            web)  systemctl restart dvc-vnc.service dvc-novnc.service ;;
+        esac
+    fi
+    sleep 2
+    verify_listen_socket "${BIND_ADDR}" "${PORT}"
+    log_ok "服務重新啟動完成。"
+}
+
+cmd_reset_session() {
+    require_root
+    ensure_deployed
+    log_step "正在強制重置桌面工作階段 (使用者：${RDP_USER})"
+
+    if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+        docker compose -f "${DVC_DOCKER_DIR}/docker-compose.yml" restart
+    else
+        pkill -9 -u "${RDP_USER}" >/dev/null 2>&1 || true
+        sleep 1
+        case "${CONN_MODE}" in
+            xrdp) systemctl restart xrdp-sesman xrdp ;;
+            vnc)  systemctl restart dvc-vnc.service ;;
+            web)  systemctl restart dvc-vnc.service dvc-novnc.service ;;
+        esac
+    fi
+    log_ok "已強制清理殘留桌面行程並重啟服務。"
+}
+
+cmd_fix_firefox() {
+    require_root
+    ensure_deployed
+    log_step "清理卡死的 Firefox 行程與 Profile 鎖定檔"
+
+    if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+        docker exec dvc-fast bash -c "
+            pkill -9 -f firefox >/dev/null 2>&1 || true
+            if [ -d '/home/${RDP_USER}/.mozilla/firefox' ]; then
+                find '/home/${RDP_USER}/.mozilla/firefox' \
+                    \( -name 'lock' -o -name '.parentlock' -o -name 'parent.lock' \) \
+                    -delete 2>/dev/null || true
+            fi
+        "
+    else
+        local user_home
+        user_home="$(get_user_home "${RDP_USER}")"
+        pkill -9 -u "${RDP_USER}" -f firefox >/dev/null 2>&1 || true
+        if [[ -d "${user_home}/.mozilla/firefox" ]]; then
+            find "${user_home}/.mozilla/firefox" \
+                \( -name "lock" -o -name ".parentlock" -o -name "parent.lock" \) \
+                -delete 2>/dev/null || true
+        fi
+    fi
+
+    log_ok "已清除 Firefox 殘留行程與鎖定檔（Profile in use 問題已排除）。"
+}
+
+cmd_passwd() {
+    require_root
+    ensure_deployed
+
+    local new_pass=""
+    if [[ "${1:-}" == "--stdin" ]]; then
+        IFS= read -r new_pass || true
+    else
+        if [[ "${CONN_MODE}" == "vnc" || "${CONN_MODE}" == "web" ]]; then
+            log_warn "注意：VNC 協定僅取密碼前 8 個字元有效。"
+        fi
+        local p1="" p2=""
+        while true; do
+            read -r -s -p "請輸入 ${RDP_USER} 的新密碼（至少 6 字元，不含冒號 :）: " p1
+            printf "\n"
+            if ! validate_password "${p1}"; then
+                log_warn "密碼不合法，請重試。"
+                continue
+            fi
+            read -r -s -p "請再次輸入新密碼確認: " p2
+            printf "\n"
+            if [[ "${p1}" != "${p2}" ]]; then
+                log_warn "兩次輸入不一致，請重試。"
+                continue
+            fi
+            new_pass="${p1}"
+            break
+        done
+    fi
+
+    validate_password "${new_pass}" || die "新密碼不符合規則（至少 6 字元且不含冒號 :）。"
+
+    if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+        printf '%s:%s\n' "${RDP_USER}" "${new_pass}" \
+            | docker exec -i dvc-fast /usr/local/bin/dvc-set-password.sh
+    else
+        printf '%s:%s\n' "${RDP_USER}" "${new_pass}" | chpasswd
+        if [[ "${CONN_MODE}" == "vnc" || "${CONN_MODE}" == "web" ]]; then
+            set_vnc_user_password "${RDP_USER}" "${new_pass}"
+        fi
+    fi
+
+    log_ok "使用者 ${RDP_USER} 的登入密碼已更新完成。"
+}
+
+cmd_change_port() {
+    require_root
+    ensure_deployed
+
+    local new_port="${1:-}"
+    local new_bind="${2:-${BIND_ADDR}}"
+
+    if [[ -z "${new_port}" ]]; then
+        new_port="$(prompt_input "請輸入新的連接埠 (1024-65535)" "${PORT}")"
+        new_bind="$(prompt_input "請輸入監聽位址 (0.0.0.0 或 127.0.0.1)" "${BIND_ADDR}")"
+    fi
+
+    validate_port "${new_port}" || die "無效埠號：${new_port}"
+    validate_bind_addr "${new_bind}" || die "無效監聽位址：${new_bind}"
+
+    local old_port="${PORT}"
+    local old_bind="${BIND_ADDR}"
+    PORT="${new_port}"
+    BIND_ADDR="${new_bind}"
+
+    log_step "更新監聽設定：${old_bind}:${old_port} -> ${BIND_ADDR}:${PORT}"
+
+    if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+        local base_img
+        base_img="${DOCKER_BASE_IMAGE:-ubuntu:22.04}"
+        generate_docker_compose "${base_img}"
+        docker compose -f "${DVC_DOCKER_DIR}/docker-compose.yml" up -d --force-recreate
+        wait_for_container_init
+    else
+        case "${CONN_MODE}" in
+            xrdp)
+                local spec
+                spec="$(format_xrdp_port_spec "${BIND_ADDR}" "${PORT}")"
+                ini_set_section_key /etc/xrdp/xrdp.ini "Globals" "port" "${spec}"
+                systemctl restart xrdp-sesman xrdp
+                ;;
+            vnc)
+                sed -i \
+                    -e "s|^Environment=DVC_VNC_BIND=.*|Environment=DVC_VNC_BIND=${BIND_ADDR}|" \
+                    -e "s|^Environment=DVC_VNC_PORT=.*|Environment=DVC_VNC_PORT=${PORT}|" \
+                    /etc/systemd/system/dvc-vnc.service
+                systemctl daemon-reload
+                systemctl restart dvc-vnc.service
+                ;;
+            web)
+                # Shift internal VNC loopback port if new Web port collides with it
+                local current_internal="${VNC_INTERNAL_PORT:-5901}"
+                local resolved_internal
+                resolved_internal="$(resolve_vnc_internal_port "${PORT}" "${current_internal}")"
+                if [[ "${resolved_internal}" != "${current_internal}" ]]; then
+                    log_info "新 Web 埠與內部 VNC 埠 (${current_internal}) 衝突，已自動將內部 VNC 埠移至 ${resolved_internal}。"
+                    VNC_INTERNAL_PORT="${resolved_internal}"
+                    sed -i "s|^Environment=DVC_VNC_PORT=.*|Environment=DVC_VNC_PORT=${VNC_INTERNAL_PORT}|" \
+                        /etc/systemd/system/dvc-vnc.service
+                    systemctl daemon-reload
+                    systemctl restart dvc-vnc.service
+                fi
+
+                local tls_args=""
+                if [[ "${WEB_TLS:-false}" == "true" ]]; then
+                    generate_web_tls_cert "${DVC_CERT_DIR}"
+                    tls_args="--cert=${DVC_CERT_DIR}/server.crt --key=${DVC_CERT_DIR}/server.key --ssl-only"
+                fi
+                local ws_bin
+                ws_bin="$(command -v websockify || echo /usr/bin/websockify)"
+                sed -i "s|^ExecStart=.*|ExecStart=${ws_bin} --web=${DVC_INSTALL_DIR}/novnc-web ${tls_args} ${BIND_ADDR}:${PORT} 127.0.0.1:${VNC_INTERNAL_PORT:-5901}|" \
+                    /etc/systemd/system/dvc-novnc.service
+                systemctl daemon-reload
+                systemctl restart dvc-novnc.service
+                ;;
+        esac
+    fi
+
+    if [[ "${old_port}" != "${PORT}" || "${BIND_ADDR}" == "127.0.0.1" ]]; then
+        cleanup_firewall_port "${old_port}"
+    fi
+    setup_firewall "${BIND_ADDR}" "${PORT}" "${DEPLOY_MODE}"
+    save_config
+    verify_listen_socket "${BIND_ADDR}" "${PORT}"
+    log_ok "監聽位址與連接埠已成功切換為 ${BIND_ADDR}:${PORT}。"
+}
+
+cmd_logs() {
+    ensure_deployed
+    local lines="${1:-40}"
+
+    if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+        docker logs --tail "${lines}" dvc-fast
+    else
+        case "${CONN_MODE}" in
+            xrdp)
+                printf "%b=== xrdp ===%b\n" "${C_CYAN}" "${C_NC}"
+                journalctl -u xrdp -n "${lines}" --no-pager || true
+                printf "\n%b=== xrdp-sesman ===%b\n" "${C_CYAN}" "${C_NC}"
+                journalctl -u xrdp-sesman -n "${lines}" --no-pager || true
+                ;;
+            vnc)
+                journalctl -u dvc-vnc.service -n "${lines}" --no-pager || true
+                ;;
+            web)
+                printf "%b=== dvc-vnc ===%b\n" "${C_CYAN}" "${C_NC}"
+                journalctl -u dvc-vnc.service -n "${lines}" --no-pager || true
+                printf "\n%b=== dvc-novnc ===%b\n" "${C_CYAN}" "${C_NC}"
+                journalctl -u dvc-novnc.service -n "${lines}" --no-pager || true
+                ;;
+        esac
+    fi
+}
+
+cmd_uninstall() {
+    require_root
+    local purge="false"
+    local assume_yes="false"
+
+    # Parse flags in any order
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --purge)   purge="true"; shift ;;
+            -y|--yes)  assume_yes="true"; shift ;;
+            *)         die "未知卸載參數：$1（支援 --purge、-y）" ;;
+        esac
+    done
+
+    if [[ -t 0 ]] && [[ "${assume_yes}" != "true" ]]; then
+        if ! prompt_yes_no "確定要卸載 DVC-Fast 嗎？" "n"; then
+            log_info "已取消卸載。"
+            exit 0
+        fi
+        if [[ "${purge}" != "true" ]] && [[ -d "${DVC_DATA_DIR}" ]]; then
+            if prompt_yes_no "是否一併刪除容器持久化使用者資料 (${DVC_DATA_DIR})？" "n"; then
+                purge="true"
+            fi
+        fi
+    fi
+
+    run_uninstall "${purge}"
+}
+
+interactive_menu() {
+    while true; do
+        printf "\n%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+        printf "%b DVC-Fast 維運管理選單 (v%s)%b\n" "${C_BOLD}${C_CYAN}" "${DVC_VERSION}" "${C_NC}"
+        printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+        printf "  1) 查看部署狀態、監聽埠與連線資訊\n"
+        printf "  2) 重新啟動遠端桌面服務\n"
+        printf "  3) 強制重置卡死的桌面工作階段\n"
+        printf "  4) 強制清理 Firefox 卡死與 Profile 鎖定檔\n"
+        printf "  5) 修改桌面登入密碼\n"
+        printf "  6) 修改連接埠 (Port) 與監聽模式 (0.0.0.0 / 127.0.0.1)\n"
+        printf "  7) 查看最近服務日誌\n"
+        printf "  8) 重新執行完整部署精靈（切換 UI / 協定 / Native<->Docker）\n"
+        printf "  9) 卸載 DVC-Fast\n"
+        printf "  0) 離開\n"
+        printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+
+        local choice=""
+        read -r -p "請選擇操作 [0-9]: " choice
+        case "${choice}" in
+            1) cmd_status || true ;;
+            2) cmd_restart || true ;;
+            3) cmd_reset_session || true ;;
+            4) cmd_fix_firefox || true ;;
+            5) cmd_passwd || true ;;
+            6) cmd_change_port || true ;;
+            7) cmd_logs 40 || true ;;
+            8) exec bash "${BASE_DIR}/install.sh" ;;
+            9) cmd_uninstall; exit 0 ;;
+            0) exit 0 ;;
+            *) log_warn "無效選項，請輸入 0～9。" ;;
+        esac
+    done
+}
+
+show_help() {
+    cat <<EOF
+DVC-Fast 管理指令 v${DVC_VERSION}
+
+用法：
+  sudo dvc-fast                            開啟互動式維運管理選單
+  sudo dvc-fast status                     檢視服務狀態、記憶體與連線資訊
+  sudo dvc-fast restart                    重新啟動桌面與遠端連線服務
+  sudo dvc-fast reset-session              強制清理卡死的使用者桌面工作階段
+  sudo dvc-fast fix-firefox                強制關閉 Firefox 並刪除 .parentlock 鎖定檔
+  sudo dvc-fast passwd [--stdin]           修改遠端桌面登入密碼
+  sudo dvc-fast port <埠號> [綁定IP]       修改連接埠與監聽位址並同步更新防火牆
+  sudo dvc-fast logs [行數]                查看服務日誌（預設 40 行）
+  sudo dvc-fast reconfigure                重新啟動完整部署精靈
+  sudo dvc-fast uninstall [--purge] [-y]   卸載 DVC-Fast
+  dvc-fast --version                       顯示版本號
+EOF
+}
+
+main() {
+    local subcmd="${1:-}"
+    if [[ -z "${subcmd}" ]]; then
+        if [[ -t 0 ]]; then
+            interactive_menu
+        else
+            show_help
+        fi
+        exit 0
+    fi
+
+    shift
+    case "${subcmd}" in
+        status)         cmd_status "$@" ;;
+        restart)        cmd_restart "$@" ;;
+        reset-session)  cmd_reset_session "$@" ;;
+        fix-firefox)    cmd_fix_firefox "$@" ;;
+        passwd)         cmd_passwd "$@" ;;
+        port)           cmd_change_port "$@" ;;
+        logs)           cmd_logs "$@" ;;
+        reconfigure)    require_root; exec bash "${BASE_DIR}/install.sh" "$@" ;;
+        uninstall)      cmd_uninstall "$@" ;;
+        -v|--version)   printf "DVC-Fast v%s\n" "${DVC_VERSION}" ;;
+        -h|--help|help) show_help ;;
+        *)              die "未知子指令：${subcmd}（請執行 dvc-fast --help 查看說明）" ;;
+    esac
+}
+
+main "$@"

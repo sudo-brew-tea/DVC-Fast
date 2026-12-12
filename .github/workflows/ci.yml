@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  lint:
+    name: Shell Lint & Anti-Pattern Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure ShellCheck is available
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y shellcheck
+          fi
+
+      - name: Run DVC-Fast linter
+        run: bash scripts/lint.sh
+
+  dry-run-os-matrix:
+    name: Dry-Run OS Compatibility (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:11-slim
+          - debian:12-slim
+          - debian:13-slim
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Native & Docker dry-run across UIs and protocols
+        run: |
+          bash install.sh --non-interactive --dry-run --mode native --ui openbox --conn xrdp --bind 127.0.0.1 --port 33899 --user dvcuser --auto-pass
+          bash install.sh --non-interactive --dry-run --mode native --ui lxde --conn vnc --bind 0.0.0.0 --port 59011 --user dvcuser --auto-pass
+          bash install.sh --non-interactive --dry-run --mode native --ui xfce4 --conn web --bind 0.0.0.0 --port 6080 --web-tls true --user dvcuser --auto-pass
+          bash install.sh --non-interactive --dry-run --mode docker --ui lxde --conn web --bind 127.0.0.1 --port 6080 --user dvcuser --auto-pass
+
+  docker-build-smoke:
+    name: Docker Image Build Smoke Test (${{ matrix.base }} / ${{ matrix.ui }} / ${{ matrix.conn }})
+    runs-on: ubuntu-latest
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - base: ubuntu:22.04
+            ui: lxde
+            conn: xrdp
+          - base: debian:12-slim
+            ui: openbox
+            conn: web
+          - base: ubuntu:24.04
+            ui: xfce4
+            conn: vnc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build multi-variant Dockerfile
+        run: |
+          docker build \
+            -f docker/Dockerfile \
+            --build-arg BASE_IMAGE="${{ matrix.base }}" \
+            --build-arg DESKTOP_UI="${{ matrix.ui }}" \
+            --build-arg CONN_MODE="${{ matrix.conn }}" \
+            --build-arg INSTALL_FIREFOX=false \
+            --build-arg ENABLE_DUMMY_AUDIO=true \
+            -t "dvc-fast-smoke:${{ matrix.ui }}-${{ matrix.conn }}" \
+            .

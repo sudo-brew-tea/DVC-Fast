@@ -1,0 +1,15 @@
+# Local environment and generated files
+.env
+*.bak
+*.bak.*
+*.tmp
+*.log
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Generated local certs or runtime test artifacts
+certs/
+data/
+dist/
