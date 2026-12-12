@@ -335,6 +335,7 @@ default_port_for_conn() {
 save_config() {
     install -d -m 0750 "${DVC_CONFIG_DIR}"
     local tmp_cfg="${DVC_CONFIG_FILE}.tmp"
+    # shellcheck disable=SC2153
     cat > "${tmp_cfg}" <<EOF
 # DVC-Fast deployment metadata (auto-generated; do NOT store plaintext passwords here)
 DVC_VERSION='${DVC_VERSION}'

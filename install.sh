@@ -161,7 +161,7 @@ install_self_files() {
     dst_real="$(readlink -f "${DVC_INSTALL_DIR}")"
 
     if [[ "${src_real}" != "${dst_real}" ]]; then
-        rm -rf "${DVC_INSTALL_DIR}/lib" "${DVC_INSTALL_DIR}/bin" "${DVC_INSTALL_DIR}/docker"
+        rm -rf "${DVC_INSTALL_DIR:?}/lib" "${DVC_INSTALL_DIR:?}/bin" "${DVC_INSTALL_DIR:?}/docker"
         cp -a "${SCRIPT_DIR}/install.sh" "${DVC_INSTALL_DIR}/install.sh"
         cp -a "${SCRIPT_DIR}/lib" "${DVC_INSTALL_DIR}/lib"
         cp -a "${SCRIPT_DIR}/bin" "${DVC_INSTALL_DIR}/bin"

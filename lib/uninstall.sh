@@ -88,16 +88,16 @@ run_uninstall() {
     rm -rf "${DVC_CONFIG_DIR}"
 
     if [[ "${purge_data}" == "true" ]]; then
-        rm -rf "${DVC_INSTALL_DIR}"
+        rm -rf "${DVC_INSTALL_DIR:?}"
         log_ok "已完整移除 DVC-Fast 程式目錄與容器資料 (${DVC_INSTALL_DIR})。"
     else
-        rm -rf "${DVC_INSTALL_DIR}/install.sh" \
-               "${DVC_INSTALL_DIR}/bin" \
-               "${DVC_INSTALL_DIR}/lib" \
-               "${DVC_INSTALL_DIR}/docker" \
-               "${DVC_INSTALL_DIR}/libexec" \
-               "${DVC_INSTALL_DIR}/novnc-web" \
-               "${DVC_DOCKER_DIR}"
+        rm -rf "${DVC_INSTALL_DIR:?}/install.sh" \
+               "${DVC_INSTALL_DIR:?}/bin" \
+               "${DVC_INSTALL_DIR:?}/lib" \
+               "${DVC_INSTALL_DIR:?}/docker" \
+               "${DVC_INSTALL_DIR:?}/libexec" \
+               "${DVC_INSTALL_DIR:?}/novnc-web" \
+               "${DVC_DOCKER_DIR:?}"
         rmdir "${DVC_INSTALL_DIR}" 2>/dev/null || true
         if [[ -d "${DVC_DATA_DIR}" ]]; then
             log_info "已保留使用者家目錄資料於 ${DVC_DATA_DIR}（如需徹底刪除請手動移除）。"
