@@ -93,3 +93,27 @@ cleanup_firewall_port() {
         fi
     fi
 }
+
+# Remove firewall rule for a port only if no other remaining DVC-Fast instance uses it
+cleanup_firewall_port_if_unused() {
+    local port="$1"
+    local exclude_instance="${2:-}"
+    if [[ -z "${port}" || "${port}" == "80" ]]; then
+        return 0
+    fi
+
+    local name used_p
+    while IFS= read -r name; do
+        [[ -z "${name}" || "${name}" == "${exclude_instance}" ]] && continue
+        used_p="$(
+            load_instance_config "${name}" >/dev/null 2>&1 || exit 0
+            printf "%s" "${PORT:-}"
+        )"
+        if [[ "${used_p}" == "${port}" ]]; then
+            log_info "Keeping firewall rule for TCP ${port} (still used by instance [${name}])."
+            return 0
+        fi
+    done < <(list_docker_instances)
+
+    cleanup_firewall_port "${port}"
+}

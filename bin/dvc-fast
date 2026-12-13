@@ -208,6 +208,9 @@ cmd_service_action() {
     fi
 
     if [[ "${action}" != "stop" ]]; then
+        if [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]]; then
+            systemctl is-active --quiet caddy || systemctl start caddy || true
+        fi
         sleep 2
         local check_bind="${BIND_ADDR}"
         [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]] && check_bind="0.0.0.0"
@@ -472,7 +475,7 @@ cmd_modify_network() {
     fi
 
     if [[ "${old_port}" != "${PORT}" || "${BIND_ADDR}" == "127.0.0.1" ]]; then
-        cleanup_firewall_port "${old_port}"
+        cleanup_firewall_port_if_unused "${old_port}" "${INSTANCE_NAME}"
     fi
     setup_firewall "${BIND_ADDR}" "${PORT}" "${DEPLOY_MODE}" "${WEB_TLS_MODE}"
 
@@ -728,7 +731,8 @@ print_panel_header() {
             printf "  Mode     : %b%s%b\n" "${C_YELLOW}" "$(tr_msg mode_none)" "${C_NC}"
             ;;
         native)
-            local n_state="${C_RED}$(tr_msg state_stopped)${C_NC}"
+            local n_state
+            n_state="${C_RED}$(tr_msg state_stopped)${C_NC}"
             is_native_service_running && n_state="${C_GREEN}$(tr_msg state_running)${C_NC}"
             local n_summary=""
             n_summary="$(
@@ -745,7 +749,8 @@ print_panel_header() {
             printf "  Mode     : %b%s%b (%s/%s %s)\n" \
                 "${C_GREEN}" "$(tr_msg mode_docker_lbl)" "${C_NC}" "${run_cnt}" "${total_cnt}" "$(tr_msg state_running)"
             if [[ -n "${DVC_CURRENT_INSTANCE:-}" ]]; then
-                local d_state="${C_RED}$(tr_msg state_stopped)${C_NC}"
+                local d_state
+                d_state="${C_RED}$(tr_msg state_stopped)${C_NC}"
                 is_docker_instance_running "${DVC_CURRENT_INSTANCE}" && d_state="${C_GREEN}$(tr_msg state_running)${C_NC}"
                 local d_summary=""
                 d_summary="$(

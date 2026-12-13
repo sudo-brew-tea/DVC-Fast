@@ -16,6 +16,10 @@ readonly _DVC_CONN_WEB_LOADED=1
 
 generate_web_tls_cert() {
     local cert_dir="$1"
+    if ! command -v openssl >/dev/null 2>&1; then
+        apt_update_once
+        apt-get install "${APT_OPTS[@]}" openssl
+    fi
     install -d -m 0700 "${cert_dir}"
 
     local cert_file="${cert_dir}/server.crt"

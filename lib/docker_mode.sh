@@ -243,12 +243,12 @@ delete_docker_instance() {
 
     remove_caddy_site "${inst_name}"
 
-    if [[ -n "${PORT:-}" ]]; then
-        cleanup_firewall_port "${PORT}"
-    fi
-
     rm -f "$(instance_config_path "${inst_name}")"
     rm -rf "${DVC_CERT_DIR:?}/${inst_name}"
+
+    if [[ -n "${PORT:-}" ]]; then
+        cleanup_firewall_port_if_unused "${PORT}" "${inst_name}"
+    fi
 
     local compose_dir
     compose_dir="$(dirname "${COMPOSE_FILE}")"
@@ -256,9 +256,15 @@ delete_docker_instance() {
         rm -rf "${compose_dir:?}"
     fi
 
-    if [[ "${purge_data}" == "true" && -n "${DATA_DIR:-}" && "${DATA_DIR}" == "${DVC_DATA_DIR}"* ]]; then
-        rm -rf "${DATA_DIR:?}"
-        log_ok "Deleted instance [${inst_name}] and purged persisted data (${DATA_DIR})."
+    if [[ "${purge_data}" == "true" && -n "${DATA_DIR:-}" ]]; then
+        if [[ "${DATA_DIR}" == "${DVC_DATA_INSTANCES_DIR}/"* ]]; then
+            rm -rf "${DATA_DIR:?}"
+            log_ok "Deleted instance [${inst_name}] and purged persisted data (${DATA_DIR})."
+        elif [[ "${DATA_DIR}" == "${DVC_DATA_DIR}" ]]; then
+            # Legacy v1.0.0 migrated instance: only remove legacy home/state, never instances/
+            rm -rf "${DVC_DATA_DIR:?}/home" "${DVC_DATA_DIR:?}/state"
+            log_ok "Deleted legacy instance [${inst_name}] and purged its home/state data."
+        fi
     else
         log_ok "Deleted instance [${inst_name}] (home data preserved at ${DATA_DIR})."
     fi

@@ -421,7 +421,7 @@ main() {
 
     # 4. Clean stale firewall port (on reconfigure/reinstall) and apply new rules
     if [[ -n "${prev_port}" ]] && [[ "${prev_port}" != "${PORT}" || "${BIND_ADDR}" == "127.0.0.1" ]]; then
-        cleanup_firewall_port "${prev_port}"
+        cleanup_firewall_port_if_unused "${prev_port}" "${INSTANCE_NAME}"
     fi
     setup_firewall "${BIND_ADDR}" "${PORT}" "${DEPLOY_MODE}" "${WEB_TLS_MODE}"
 

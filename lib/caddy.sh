@@ -107,9 +107,17 @@ EOF
     fi
 
     if systemctl is-active --quiet caddy; then
-        systemctl reload caddy || systemctl restart caddy
+        if ! systemctl reload caddy; then
+            systemctl restart caddy || {
+                log_err "Caddy failed to reload/restart. Check if port 80 or ${public_port} is occupied (journalctl -u caddy -n 30)."
+                return 1
+            }
+        fi
     else
-        systemctl restart caddy
+        if ! systemctl restart caddy; then
+            log_err "Caddy failed to start. Check if port 80 or ${public_port} is occupied by another service (journalctl -u caddy -n 30)."
+            return 1
+        fi
     fi
 
     log_ok "Caddy HTTPS reverse proxy configured: ${site_addr} -> 127.0.0.1:${backend_port}"
