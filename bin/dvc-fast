@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# DVC-Fast Day-2 Management CLI & Interactive Menu (/usr/local/bin/dvc-fast)
+# DVC-Fast Unified SSH Control Panel & Day-2 CLI (/usr/local/bin/DVC-Fast)
+# Auto-detects Standard (Native) vs Docker (Multi-Instance) mode and dynamically
+# filters menu options, with trilingual UI (EN / zh-TW / zh-CN).
 # ==============================================================================
 set -euo pipefail
 
-# Resolve real script directory even when called via /usr/local/bin/dvc-fast symlink
+# Resolve real script directory even when called via /usr/local/bin/DVC-Fast symlink
 SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 BASE_DIR="$(cd "$(dirname "${SELF_PATH}")/.." && pwd)"
 
 # shellcheck source=../lib/common.sh
 source "${BASE_DIR}/lib/common.sh"
+# shellcheck source=../lib/i18n.sh
+source "${BASE_DIR}/lib/i18n.sh"
+# shellcheck source=../lib/caddy.sh
+source "${BASE_DIR}/lib/caddy.sh"
+# shellcheck source=../lib/instances.sh
+source "${BASE_DIR}/lib/instances.sh"
 # shellcheck source=../lib/tui.sh
 source "${BASE_DIR}/lib/tui.sh"
 # shellcheck source=../lib/user.sh
@@ -30,59 +38,191 @@ source "${BASE_DIR}/lib/firewall.sh"
 source "${BASE_DIR}/lib/verify.sh"
 # shellcheck source=../lib/uninstall.sh
 source "${BASE_DIR}/lib/uninstall.sh"
+# shellcheck source=../lib/updater.sh
+source "${BASE_DIR}/lib/updater.sh"
 
-ensure_deployed() {
-    if ! load_config; then
-        die "找不到 DVC-Fast 設定檔 (${DVC_CONFIG_FILE})，請先執行 sudo bash ${BASE_DIR}/install.sh 完成部署。"
+# Load either the active Native config or the target Docker instance config
+load_target_host() {
+    local target_inst="${1:-}"
+    local mode
+    mode="$(detect_runtime_mode)"
+
+    if [[ "${mode}" == "none" ]]; then
+        die "DVC-Fast is not deployed yet. Run 'sudo DVC-Fast' to install."
+    fi
+
+    if [[ "${mode}" == "docker" ]]; then
+        local inst="${target_inst:-${DVC_CURRENT_INSTANCE:-}}"
+        if [[ -z "${inst}" ]] || ! load_instance_config "${inst}"; then
+            die "Docker instance '${inst:-<none>}' not found."
+        fi
+    else
+        load_config || die "Native deployment config (${DVC_CONFIG_FILE}) not found."
+        INSTANCE_NAME="native"
     fi
 }
 
+# ------------------------------------------------------------------------------
+# Core Actions (Mode-Aware: Native & Docker Multi-Instance)
+# ------------------------------------------------------------------------------
+cmd_list_instances() {
+    local mode
+    mode="$(detect_runtime_mode)"
+    if [[ "${mode}" != "docker" ]]; then
+        log_info "Current mode is '${mode}' (multi-instance list applies to Docker mode)."
+        return 0
+    fi
+
+    printf "\n%b================================================================================%b\n" "${C_CYAN}" "${C_NC}"
+    printf "%b  %-3s %-14s %-8s %-6s %-12s %-22s %s%b\n" \
+        "${C_BOLD}" "Act" "Instance" "UI" "Conn" "TLS" "Bind/Target" "Status" "${C_NC}"
+    printf "%b--------------------------------------------------------------------------------%b\n" "${C_CYAN}" "${C_NC}"
+
+    local name
+    while IFS= read -r name; do
+        [[ -z "${name}" ]] && continue
+        local marker=" "
+        [[ "${name}" == "${DVC_CURRENT_INSTANCE:-}" ]] && marker="*"
+
+        local state_txt="${C_RED}Stopped${C_NC}"
+        if is_docker_instance_running "${name}"; then
+            state_txt="${C_GREEN}Running${C_NC}"
+        fi
+
+        local row_ui row_conn row_tls row_target
+        row_ui="$(load_instance_config "${name}" >/dev/null 2>&1 && printf "%s" "${DESKTOP_UI:-?}")"
+        row_conn="$(load_instance_config "${name}" >/dev/null 2>&1 && printf "%s" "${CONN_MODE:-?}")"
+        row_tls="$(load_instance_config "${name}" >/dev/null 2>&1 && printf "%s" "${WEB_TLS_MODE:-none}")"
+        row_target="$(
+            load_instance_config "${name}" >/dev/null 2>&1 || exit 0
+            if [[ "${CONN_MODE:-}" == "web" && ( "${WEB_TLS_MODE:-none}" == "domain" || "${WEB_TLS_MODE:-none}" == "ip-cert" ) ]]; then
+                printf "%s:%s" "${WEB_DOMAIN:-?}" "${PORT:-?}"
+            else
+                printf "%s:%s" "${BIND_ADDR:-?}" "${PORT:-?}"
+            fi
+        )"
+
+        printf "  %-3s %-14s %-8s %-6s %-12s %-22s %b\n" \
+            "${marker}" "${name}" "${row_ui}" "${row_conn}" "${row_tls}" "${row_target}" "${state_txt}"
+    done < <(list_docker_instances)
+    printf "%b================================================================================%b\n" "${C_CYAN}" "${C_NC}"
+}
+
+cmd_switch_instance() {
+    local target="${1:-}"
+    local mode
+    mode="$(detect_runtime_mode)"
+    [[ "${mode}" == "docker" ]] || die "Instance switching is available only in Docker mode."
+
+    if [[ -n "${target}" ]]; then
+        instance_exists "${target}" || die "Instance '${target}' does not exist."
+        DVC_CURRENT_INSTANCE="${target}"
+        save_global_config
+        log_ok "Switched active instance to [${target}]."
+        return 0
+    fi
+
+    local -a names=()
+    local n
+    while IFS= read -r n; do
+        [[ -n "${n}" ]] && names+=("${n}")
+    done < <(list_docker_instances)
+
+    if (( ${#names[@]} == 0 )); then
+        log_warn "No Docker instances found."
+        return 1
+    fi
+
+    cmd_list_instances
+    printf "\n"
+    local i
+    for (( i = 0; i < ${#names[@]}; i++ )); do
+        printf "  %d) %s\n" "$((i + 1))" "${names[$i]}"
+    done
+    printf "  0) %s\n" "$(tr_msg menu_back)"
+
+    local choice=""
+    while true; do
+        read -r -p "$(tr_msg prompt_choice) [0-${#names[@]}]: " choice
+        if [[ "${choice}" == "0" ]]; then
+            return 0
+        fi
+        if [[ "${choice}" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#names[@]} )); then
+            DVC_CURRENT_INSTANCE="${names[$((choice - 1))]}"
+            save_global_config
+            log_ok "Active instance switched to [${DVC_CURRENT_INSTANCE}]."
+            return 0
+        fi
+        log_warn "$(tr_msg err_invalid_choice)"
+    done
+}
+
 cmd_status() {
-    ensure_deployed
+    load_target_host "${1:-}"
     print_connection_info ""
-    log_step "即時服務與監聽狀態"
+    log_step "Live Service & Socket Status"
     if [[ "${DEPLOY_MODE}" == "docker" ]]; then
-        docker ps --filter "name=^dvc-fast$" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
+        docker ps -a --filter "name=^${CONTAINER_NAME}$" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
+        if [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]]; then
+            systemctl --no-pager -l status caddy | head -n 12 || true
+        fi
     else
         case "${CONN_MODE}" in
             xrdp) systemctl --no-pager -l status xrdp xrdp-sesman | head -n 25 || true ;;
             vnc)  systemctl --no-pager -l status dvc-vnc.service | head -n 20 || true ;;
-            web)  systemctl --no-pager -l status dvc-vnc.service dvc-novnc.service | head -n 25 || true ;;
+            web)
+                systemctl --no-pager -l status dvc-vnc.service dvc-novnc.service | head -n 25 || true
+                if [[ "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ]]; then
+                    systemctl --no-pager -l status caddy | head -n 12 || true
+                fi
+                ;;
         esac
     fi
 
     local ss_out
     ss_out="$(ss -H -ltnp 2>/dev/null || true)"
-    printf "\n%b監聽連接埠 (%s)：%b\n" "${C_BOLD}" "${PORT}" "${C_NC}"
+    printf "\n%bListening on port %s:%b\n" "${C_BOLD}" "${PORT}" "${C_NC}"
     awk -v p=":${PORT}$" '$4 ~ p {print "  " $0}' <<< "${ss_out}"
 }
 
-cmd_restart() {
+cmd_service_action() {
+    local action="$1"
+    local target="${2:-}"
     require_root
-    ensure_deployed
-    log_step "正在重新啟動 DVC-Fast 服務 (${DEPLOY_MODE} / ${CONN_MODE})"
+    load_target_host "${target}"
+
+    log_step "Running '${action}' on [${INSTANCE_NAME}] (${DEPLOY_MODE} / ${CONN_MODE})"
 
     if [[ "${DEPLOY_MODE}" == "docker" ]]; then
-        docker compose -f "${DVC_DOCKER_DIR}/docker-compose.yml" restart
+        case "${action}" in
+            start)   docker compose -f "${COMPOSE_FILE}" start ;;
+            stop)    docker compose -f "${COMPOSE_FILE}" stop ;;
+            restart) docker compose -f "${COMPOSE_FILE}" restart ;;
+        esac
     else
         case "${CONN_MODE}" in
-            xrdp) systemctl restart xrdp-sesman xrdp ;;
-            vnc)  systemctl restart dvc-vnc.service ;;
-            web)  systemctl restart dvc-vnc.service dvc-novnc.service ;;
+            xrdp) systemctl "${action}" xrdp-sesman xrdp ;;
+            vnc)  systemctl "${action}" dvc-vnc.service ;;
+            web)  systemctl "${action}" dvc-vnc.service dvc-novnc.service ;;
         esac
     fi
-    sleep 2
-    verify_listen_socket "${BIND_ADDR}" "${PORT}"
-    log_ok "服務重新啟動完成。"
+
+    if [[ "${action}" != "stop" ]]; then
+        sleep 2
+        local check_bind="${BIND_ADDR}"
+        [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]] && check_bind="0.0.0.0"
+        verify_listen_socket "${check_bind}" "${PORT}"
+    fi
+    log_ok "Action '${action}' completed for [${INSTANCE_NAME}]."
 }
 
 cmd_reset_session() {
     require_root
-    ensure_deployed
-    log_step "正在強制重置桌面工作階段 (使用者：${RDP_USER})"
+    load_target_host "${1:-}"
+    log_step "Force resetting frozen desktop session [${INSTANCE_NAME}] (user: ${RDP_USER})"
 
     if [[ "${DEPLOY_MODE}" == "docker" ]]; then
-        docker compose -f "${DVC_DOCKER_DIR}/docker-compose.yml" restart
+        docker compose -f "${COMPOSE_FILE}" restart
     else
         pkill -9 -u "${RDP_USER}" >/dev/null 2>&1 || true
         sleep 1
@@ -92,16 +232,18 @@ cmd_reset_session() {
             web)  systemctl restart dvc-vnc.service dvc-novnc.service ;;
         esac
     fi
-    log_ok "已強制清理殘留桌面行程並重啟服務。"
+    log_ok "Desktop session reset completed."
 }
 
 cmd_fix_firefox() {
     require_root
-    ensure_deployed
-    log_step "清理卡死的 Firefox 行程與 Profile 鎖定檔"
+    load_target_host "${1:-}"
+    local clear_cache="${2:-false}"
+
+    log_step "Cleaning Firefox locks on [${INSTANCE_NAME}]"
 
     if [[ "${DEPLOY_MODE}" == "docker" ]]; then
-        docker exec dvc-fast bash -c "
+        docker exec "${CONTAINER_NAME}" bash -c "
             pkill -9 -f firefox >/dev/null 2>&1 || true
             if [ -d '/home/${RDP_USER}/.mozilla/firefox' ]; then
                 find '/home/${RDP_USER}/.mozilla/firefox' \
@@ -109,6 +251,9 @@ cmd_fix_firefox() {
                     -delete 2>/dev/null || true
             fi
         "
+        if [[ "${clear_cache}" == "true" ]]; then
+            docker exec "${CONTAINER_NAME}" bash -c "rm -rf '/home/${RDP_USER}/.cache/mozilla/firefox'/* 2>/dev/null || true"
+        fi
     else
         local user_home
         user_home="$(get_user_home "${RDP_USER}")"
@@ -118,34 +263,47 @@ cmd_fix_firefox() {
                 \( -name "lock" -o -name ".parentlock" -o -name "parent.lock" \) \
                 -delete 2>/dev/null || true
         fi
+        if [[ "${clear_cache}" == "true" && -d "${user_home}/.cache/mozilla/firefox" ]]; then
+            rm -rf "${user_home:?}/.cache/mozilla/firefox"/* 2>/dev/null || true
+        fi
     fi
 
-    log_ok "已清除 Firefox 殘留行程與鎖定檔（Profile in use 問題已排除）。"
+    log_ok "Firefox processes and profile locks cleared."
 }
 
 cmd_passwd() {
     require_root
-    ensure_deployed
+    local from_stdin="false"
+    local target=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --stdin) from_stdin="true"; shift ;;
+            *)       target="$1"; shift ;;
+        esac
+    done
+
+    load_target_host "${target}"
 
     local new_pass=""
-    if [[ "${1:-}" == "--stdin" ]]; then
+    if [[ "${from_stdin}" == "true" ]]; then
         IFS= read -r new_pass || true
     else
         if [[ "${CONN_MODE}" == "vnc" || "${CONN_MODE}" == "web" ]]; then
-            log_warn "注意：VNC 協定僅取密碼前 8 個字元有效。"
+            log_warn "$(tr_msg warn_vnc_8char)"
         fi
         local p1="" p2=""
         while true; do
-            read -r -s -p "請輸入 ${RDP_USER} 的新密碼（至少 6 字元，不含冒號 :）: " p1
+            read -r -s -p "$(tr_msg prompt_pass1)" p1
             printf "\n"
             if ! validate_password "${p1}"; then
-                log_warn "密碼不合法，請重試。"
+                log_warn "$(tr_msg err_pass_invalid)"
                 continue
             fi
-            read -r -s -p "請再次輸入新密碼確認: " p2
+            read -r -s -p "$(tr_msg prompt_pass2)" p2
             printf "\n"
             if [[ "${p1}" != "${p2}" ]]; then
-                log_warn "兩次輸入不一致，請重試。"
+                log_warn "$(tr_msg err_pass_mismatch)"
                 continue
             fi
             new_pass="${p1}"
@@ -153,11 +311,11 @@ cmd_passwd() {
         done
     fi
 
-    validate_password "${new_pass}" || die "新密碼不符合規則（至少 6 字元且不含冒號 :）。"
+    validate_password "${new_pass}" || die "$(tr_msg err_pass_invalid)"
 
     if [[ "${DEPLOY_MODE}" == "docker" ]]; then
         printf '%s:%s\n' "${RDP_USER}" "${new_pass}" \
-            | docker exec -i dvc-fast /usr/local/bin/dvc-set-password.sh
+            | docker exec -i "${CONTAINER_NAME}" /usr/local/bin/dvc-set-password.sh
     else
         printf '%s:%s\n' "${RDP_USER}" "${new_pass}" | chpasswd
         if [[ "${CONN_MODE}" == "vnc" || "${CONN_MODE}" == "web" ]]; then
@@ -165,37 +323,94 @@ cmd_passwd() {
         fi
     fi
 
-    log_ok "使用者 ${RDP_USER} 的登入密碼已更新完成。"
+    log_ok "Password updated for ${RDP_USER} on [${INSTANCE_NAME}]."
 }
 
-cmd_change_port() {
+# Modify listening port, bind address, and (for Web mode) HTTPS certificate mode
+cmd_modify_network() {
     require_root
-    ensure_deployed
-
     local new_port="${1:-}"
-    local new_bind="${2:-${BIND_ADDR}}"
+    local new_bind="${2:-}"
+    local target="${3:-}"
 
-    if [[ -z "${new_port}" ]]; then
-        new_port="$(prompt_input "請輸入新的連接埠 (1024-65535)" "${PORT}")"
-        new_bind="$(prompt_input "請輸入監聽位址 (0.0.0.0 或 127.0.0.1)" "${BIND_ADDR}")"
-    fi
-
-    validate_port "${new_port}" || die "無效埠號：${new_port}"
-    validate_bind_addr "${new_bind}" || die "無效監聽位址：${new_bind}"
+    load_target_host "${target}"
 
     local old_port="${PORT}"
-    local old_bind="${BIND_ADDR}"
-    PORT="${new_port}"
-    BIND_ADDR="${new_bind}"
+    local old_tls_mode="${WEB_TLS_MODE}"
 
-    log_step "更新監聽設定：${old_bind}:${old_port} -> ${BIND_ADDR}:${PORT}"
+    if [[ -z "${new_port}" ]]; then
+        printf "\n%bCurrent Network Config [%s]:%b %s:%s (protocol: %s, TLS: %s %s)\n" \
+            "${C_BOLD}" "${INSTANCE_NAME}" "${C_NC}" "${BIND_ADDR}" "${PORT}" "${CONN_MODE}" "${WEB_TLS_MODE}" "${WEB_DOMAIN}"
+
+        new_bind="$(prompt_input "Bind address (0.0.0.0 or 127.0.0.1)" "${BIND_ADDR}")"
+        validate_bind_addr "${new_bind}" || die "Invalid bind address: ${new_bind}"
+        BIND_ADDR="${new_bind}"
+
+        if [[ "${CONN_MODE}" == "web" ]]; then
+            tui_select_web_tls_mode
+        fi
+
+        local allow_443="false"
+        if [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]]; then
+            allow_443="true"
+        fi
+
+        local def_p="${PORT}"
+        if [[ "${allow_443}" == "true" && "${old_tls_mode}" != "domain" && "${old_tls_mode}" != "ip-cert" ]]; then
+            def_p="$(suggest_free_port "web" "${WEB_TLS_MODE}" "${INSTANCE_NAME}")"
+        fi
+
+        while true; do
+            new_port="$(prompt_input "$(tr_msg prompt_port)" "${def_p}")"
+            if ! validate_port "${new_port}" "${allow_443}"; then
+                log_warn "$(tr_msg err_port)"
+                continue
+            fi
+            if [[ "${new_port}" != "${old_port}" ]] && is_port_allocated_anywhere "${new_port}" "${INSTANCE_NAME}"; then
+                if ! prompt_yes_no "$(tr_msg warn_port_used) (${new_port})" "n"; then
+                    continue
+                fi
+            fi
+            break
+        done
+    else
+        new_bind="${new_bind:-${BIND_ADDR}}"
+        validate_bind_addr "${new_bind}" || die "Invalid bind address: ${new_bind}"
+        BIND_ADDR="${new_bind}"
+        local allow_443="false"
+        [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]] && allow_443="true"
+        validate_port "${new_port}" "${allow_443}" || die "Invalid port: ${new_port}"
+    fi
+
+    PORT="${new_port}"
+    sync_web_tls_vars
+
+    log_step "Applying updated network config on [${INSTANCE_NAME}]: ${BIND_ADDR}:${PORT} (TLS: ${WEB_TLS_MODE})"
 
     if [[ "${DEPLOY_MODE}" == "docker" ]]; then
-        local base_img
-        base_img="${DOCKER_BASE_IMAGE:-ubuntu:22.04}"
-        generate_docker_compose "${base_img}"
-        docker compose -f "${DVC_DOCKER_DIR}/docker-compose.yml" up -d --force-recreate
-        wait_for_container_init
+        if [[ "${CONN_MODE}" == "web" ]]; then
+            case "${WEB_TLS_MODE}" in
+                domain|ip-cert)
+                    WEB_BACKEND_PORT="$(allocate_unique_backend_port "${WEB_BACKEND_PORT:-16080}" "${INSTANCE_NAME}")"
+                    ;;
+                selfsigned)
+                    remove_caddy_site "${INSTANCE_NAME}"
+                    generate_web_tls_cert "${DVC_CERT_DIR}/${INSTANCE_NAME}"
+                    ;;
+                none)
+                    remove_caddy_site "${INSTANCE_NAME}"
+                    ;;
+            esac
+        fi
+
+        generate_docker_compose "${DOCKER_BASE_IMAGE:-ubuntu:22.04}"
+        docker compose -f "${COMPOSE_FILE}" up -d --force-recreate
+        wait_for_container_init "${CONTAINER_NAME}"
+
+        if [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]]; then
+            setup_caddy_site "${INSTANCE_NAME}" "${WEB_TLS_MODE}" "${WEB_DOMAIN}" "${PORT}" "${WEB_BACKEND_PORT}"
+        fi
+        save_instance_config "${INSTANCE_NAME}"
     else
         case "${CONN_MODE}" in
             xrdp)
@@ -213,49 +428,71 @@ cmd_change_port() {
                 systemctl restart dvc-vnc.service
                 ;;
             web)
-                # Shift internal VNC loopback port if new Web port collides with it
-                local current_internal="${VNC_INTERNAL_PORT:-5901}"
-                local resolved_internal
-                resolved_internal="$(resolve_vnc_internal_port "${PORT}" "${current_internal}")"
-                if [[ "${resolved_internal}" != "${current_internal}" ]]; then
-                    log_info "新 Web 埠與內部 VNC 埠 (${current_internal}) 衝突，已自動將內部 VNC 埠移至 ${resolved_internal}。"
-                    VNC_INTERNAL_PORT="${resolved_internal}"
+                local cur_vnc="${VNC_INTERNAL_PORT:-5901}"
+                local res_vnc
+                res_vnc="$(resolve_vnc_internal_port "${PORT}" "${cur_vnc}")"
+                if [[ "${res_vnc}" != "${cur_vnc}" ]]; then
+                    VNC_INTERNAL_PORT="${res_vnc}"
                     sed -i "s|^Environment=DVC_VNC_PORT=.*|Environment=DVC_VNC_PORT=${VNC_INTERNAL_PORT}|" \
                         /etc/systemd/system/dvc-vnc.service
                     systemctl daemon-reload
                     systemctl restart dvc-vnc.service
                 fi
 
-                local tls_args=""
-                if [[ "${WEB_TLS:-false}" == "true" ]]; then
-                    generate_web_tls_cert "${DVC_CERT_DIR}"
-                    tls_args="--cert=${DVC_CERT_DIR}/server.crt --key=${DVC_CERT_DIR}/server.key --ssl-only"
-                fi
-                local ws_bin
+                local ws_bin ws_listen tls_args=""
                 ws_bin="$(command -v websockify || echo /usr/bin/websockify)"
-                sed -i "s|^ExecStart=.*|ExecStart=${ws_bin} --web=${DVC_INSTALL_DIR}/novnc-web ${tls_args} ${BIND_ADDR}:${PORT} 127.0.0.1:${VNC_INTERNAL_PORT:-5901}|" \
+                case "${WEB_TLS_MODE}" in
+                    domain|ip-cert)
+                        WEB_BACKEND_PORT="$(allocate_unique_backend_port "${WEB_BACKEND_PORT:-16080}" "native")"
+                        ws_listen="127.0.0.1:${WEB_BACKEND_PORT}"
+                        ;;
+                    selfsigned)
+                        remove_caddy_site "native"
+                        generate_web_tls_cert "${DVC_CERT_DIR}"
+                        ws_listen="${BIND_ADDR}:${PORT}"
+                        tls_args="--cert=${DVC_CERT_DIR}/server.crt --key=${DVC_CERT_DIR}/server.key --ssl-only"
+                        ;;
+                    none)
+                        remove_caddy_site "native"
+                        ws_listen="${BIND_ADDR}:${PORT}"
+                        ;;
+                esac
+
+                sed -i "s|^ExecStart=.*|ExecStart=${ws_bin} --web=${DVC_INSTALL_DIR}/novnc-web ${tls_args} ${ws_listen} 127.0.0.1:${VNC_INTERNAL_PORT:-5901}|" \
                     /etc/systemd/system/dvc-novnc.service
                 systemctl daemon-reload
                 systemctl restart dvc-novnc.service
+
+                if [[ "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ]]; then
+                    setup_caddy_site "native" "${WEB_TLS_MODE}" "${WEB_DOMAIN}" "${PORT}" "${WEB_BACKEND_PORT}"
+                fi
                 ;;
         esac
+        save_config
     fi
 
     if [[ "${old_port}" != "${PORT}" || "${BIND_ADDR}" == "127.0.0.1" ]]; then
         cleanup_firewall_port "${old_port}"
     fi
-    setup_firewall "${BIND_ADDR}" "${PORT}" "${DEPLOY_MODE}"
-    save_config
-    verify_listen_socket "${BIND_ADDR}" "${PORT}"
-    log_ok "監聽位址與連接埠已成功切換為 ${BIND_ADDR}:${PORT}。"
+    setup_firewall "${BIND_ADDR}" "${PORT}" "${DEPLOY_MODE}" "${WEB_TLS_MODE}"
+
+    local check_bind="${BIND_ADDR}"
+    [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]] && check_bind="0.0.0.0"
+    verify_listen_socket "${check_bind}" "${PORT}"
+    log_ok "Network configuration updated cleanly."
 }
 
 cmd_logs() {
-    ensure_deployed
     local lines="${1:-40}"
+    local target="${2:-}"
+    load_target_host "${target}"
 
     if [[ "${DEPLOY_MODE}" == "docker" ]]; then
-        docker logs --tail "${lines}" dvc-fast
+        docker logs --tail "${lines}" "${CONTAINER_NAME}"
+        if [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]]; then
+            printf "\n%b=== caddy ===%b\n" "${C_CYAN}" "${C_NC}"
+            journalctl -u caddy -n 20 --no-pager || true
+        fi
     else
         case "${CONN_MODE}" in
             xrdp)
@@ -272,9 +509,48 @@ cmd_logs() {
                 journalctl -u dvc-vnc.service -n "${lines}" --no-pager || true
                 printf "\n%b=== dvc-novnc ===%b\n" "${C_CYAN}" "${C_NC}"
                 journalctl -u dvc-novnc.service -n "${lines}" --no-pager || true
+                if [[ "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ]]; then
+                    printf "\n%b=== caddy ===%b\n" "${C_CYAN}" "${C_NC}"
+                    journalctl -u caddy -n 20 --no-pager || true
+                fi
                 ;;
         esac
     fi
+}
+
+cmd_delete_instance() {
+    require_root
+    local inst_name=""
+    local purge="false"
+    local assume_yes="false"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --purge)  purge="true"; shift ;;
+            -y|--yes) assume_yes="true"; shift ;;
+            *)        inst_name="$1"; shift ;;
+        esac
+    done
+
+    local mode
+    mode="$(detect_runtime_mode)"
+    [[ "${mode}" == "docker" ]] || die "Deleting individual instances applies only to Docker mode."
+    inst_name="${inst_name:-${DVC_CURRENT_INSTANCE:-}}"
+    instance_exists "${inst_name}" || die "Instance '${inst_name}' not found."
+
+    if [[ -t 0 && "${assume_yes}" != "true" ]]; then
+        if ! prompt_yes_no "Delete Docker instance [${inst_name}]?" "n"; then
+            log_info "$(tr_msg cancelled)"
+            return 0
+        fi
+        if [[ "${purge}" != "true" ]]; then
+            if prompt_yes_no "Also delete persisted home data for [${inst_name}]?" "n"; then
+                purge="true"
+            fi
+        fi
+    fi
+
+    delete_docker_instance "${inst_name}" "${purge}"
 }
 
 cmd_uninstall() {
@@ -282,22 +558,21 @@ cmd_uninstall() {
     local purge="false"
     local assume_yes="false"
 
-    # Parse flags in any order
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --purge)   purge="true"; shift ;;
             -y|--yes)  assume_yes="true"; shift ;;
-            *)         die "未知卸載參數：$1（支援 --purge、-y）" ;;
+            *)         die "Unknown uninstall option: $1" ;;
         esac
     done
 
-    if [[ -t 0 ]] && [[ "${assume_yes}" != "true" ]]; then
-        if ! prompt_yes_no "確定要卸載 DVC-Fast 嗎？" "n"; then
-            log_info "已取消卸載。"
-            exit 0
+    if [[ -t 0 && "${assume_yes}" != "true" ]]; then
+        if ! prompt_yes_no "Confirm full uninstall of DVC-Fast?" "n"; then
+            log_info "$(tr_msg cancelled)"
+            return 0
         fi
-        if [[ "${purge}" != "true" ]] && [[ -d "${DVC_DATA_DIR}" ]]; then
-            if prompt_yes_no "是否一併刪除容器持久化使用者資料 (${DVC_DATA_DIR})？" "n"; then
+        if [[ "${purge}" != "true" && -d "${DVC_DATA_DIR}" ]]; then
+            if prompt_yes_no "Also purge all persisted container home data (${DVC_DATA_DIR})?" "n"; then
                 purge="true"
             fi
         fi
@@ -306,57 +581,313 @@ cmd_uninstall() {
     run_uninstall "${purge}"
 }
 
-interactive_menu() {
+# ------------------------------------------------------------------------------
+# Interactive Submenus & Mode-Filtered Main SSH Panel (3X-UI Style)
+# ------------------------------------------------------------------------------
+pause_prompt() {
+    printf "\n"
+    read -r -p "$(tr_msg press_enter)" _
+}
+
+submenu_manage_host() {
     while true; do
+        local mode
+        mode="$(detect_runtime_mode)"
+        if [[ "${mode}" == "none" ]]; then
+            return 0
+        fi
+
+        local inst_lbl="native"
+        [[ "${mode}" == "docker" ]] && inst_lbl="${DVC_CURRENT_INSTANCE}"
+
         printf "\n%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
-        printf "%b DVC-Fast 維運管理選單 (v%s)%b\n" "${C_BOLD}${C_CYAN}" "${DVC_VERSION}" "${C_NC}"
+        printf "%b  %s  [%s]%b\n" "${C_BOLD}${C_CYAN}" "$(tr_msg sub_manage_title)" "${inst_lbl}" "${C_NC}"
         printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
-        printf "  1) 查看部署狀態、監聽埠與連線資訊\n"
-        printf "  2) 重新啟動遠端桌面服務\n"
-        printf "  3) 強制重置卡死的桌面工作階段\n"
-        printf "  4) 強制清理 Firefox 卡死與 Profile 鎖定檔\n"
-        printf "  5) 修改桌面登入密碼\n"
-        printf "  6) 修改連接埠 (Port) 與監聽模式 (0.0.0.0 / 127.0.0.1)\n"
-        printf "  7) 查看最近服務日誌\n"
-        printf "  8) 重新執行完整部署精靈（切換 UI / 協定 / Native<->Docker）\n"
-        printf "  9) 卸載 DVC-Fast\n"
-        printf "  0) 離開\n"
+        printf "  1) %s\n" "$(tr_msg sub_status)"
+        printf "  2) %s\n" "$(tr_msg sub_start)"
+        printf "  3) %s\n" "$(tr_msg sub_stop)"
+        printf "  4) %s\n" "$(tr_msg sub_restart)"
+        printf "  5) %s\n" "$(tr_msg sub_reset)"
+        printf "  6) %s\n" "$(tr_msg sub_firefox)"
+        printf "  7) %s\n" "$(tr_msg sub_passwd)"
+        printf "  8) %s\n" "$(tr_msg sub_network)"
+        printf "  9) %s\n" "$(tr_msg sub_logs)"
+        if [[ "${mode}" == "docker" ]]; then
+            printf " 10) %s\n" "$(tr_msg sub_delete_inst)"
+        fi
+        printf "  0) %s\n" "$(tr_msg menu_back)"
         printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
 
+        local ch=""
+        read -r -p "$(tr_msg prompt_choice): " ch
+        case "${ch}" in
+            1) cmd_status || true; pause_prompt ;;
+            2) cmd_service_action start || true; pause_prompt ;;
+            3) cmd_service_action stop || true; pause_prompt ;;
+            4) cmd_service_action restart || true; pause_prompt ;;
+            5) cmd_reset_session || true; pause_prompt ;;
+            6) cmd_fix_firefox "" "false" || true; pause_prompt ;;
+            7) cmd_passwd || true; pause_prompt ;;
+            8) cmd_modify_network || true; pause_prompt ;;
+            9) cmd_logs 40 || true; pause_prompt ;;
+            10)
+                if [[ "${mode}" == "docker" ]]; then
+                    cmd_delete_instance || true
+                    pause_prompt
+                    return 0
+                else
+                    log_warn "$(tr_msg err_invalid_choice)"
+                fi
+                ;;
+            0) return 0 ;;
+            *) log_warn "$(tr_msg err_invalid_choice)" ;;
+        esac
+    done
+}
+
+submenu_clean_data() {
+    while true; do
+        local mode
+        mode="$(detect_runtime_mode)"
+
+        printf "\n%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+        printf "%b  %s%b\n" "${C_BOLD}${C_CYAN}" "$(tr_msg clean_title)" "${C_NC}"
+        printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+        printf "  1) %s\n" "$(tr_msg clean_ff)"
+        if command -v docker >/dev/null 2>&1; then
+            printf "  2) %s\n" "$(tr_msg clean_docker_prune)"
+        fi
+        if [[ "${mode}" == "docker" && -n "${DVC_CURRENT_INSTANCE:-}" ]]; then
+            printf "  3) %s [%s]\n" "$(tr_msg clean_inst_data)" "${DVC_CURRENT_INSTANCE}"
+        fi
+        printf "  4) %s\n" "$(tr_msg clean_uninstall_keep)"
+        printf "  5) %s\n" "$(tr_msg clean_uninstall_purge)"
+        printf "  0) %s\n" "$(tr_msg menu_back)"
+        printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+
+        local ch=""
+        read -r -p "$(tr_msg prompt_choice): " ch
+        case "${ch}" in
+            1)
+                if [[ "${mode}" == "none" ]]; then
+                    log_warn "No active deployment found."
+                else
+                    cmd_fix_firefox "" "true" || true
+                fi
+                pause_prompt
+                ;;
+            2)
+                if command -v docker >/dev/null 2>&1; then
+                    require_root
+                    log_step "Pruning dangling Docker images and build cache..."
+                    docker image prune -f || true
+                    docker builder prune -f || true
+                    log_ok "Docker cache cleanup completed."
+                else
+                    log_warn "$(tr_msg err_invalid_choice)"
+                fi
+                pause_prompt
+                ;;
+            3)
+                if [[ "${mode}" == "docker" && -n "${DVC_CURRENT_INSTANCE:-}" ]]; then
+                    cmd_delete_instance "${DVC_CURRENT_INSTANCE}" --purge || true
+                    pause_prompt
+                    return 0
+                else
+                    log_warn "$(tr_msg err_invalid_choice)"
+                fi
+                ;;
+            4)
+                cmd_uninstall
+                exit 0
+                ;;
+            5)
+                cmd_uninstall --purge
+                exit 0
+                ;;
+            0) return 0 ;;
+            *) log_warn "$(tr_msg err_invalid_choice)" ;;
+        esac
+    done
+}
+
+print_panel_header() {
+    local mode="$1"
+    local ram_used ram_total swap_used swap_total
+    ram_used="$(get_used_ram_mb)"
+    ram_total="$(get_total_ram_mb)"
+    swap_used="$(get_used_swap_mb)"
+    swap_total="$(get_total_swap_mb)"
+
+    printf "\n%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+    printf "%b  %s  (v%s | %s)%b\n" "${C_BOLD}${C_CYAN}" "$(tr_msg panel_title)" "${DVC_VERSION}" "$(lang_display_name "${DVC_LANG}")" "${C_NC}"
+    printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+
+    case "${mode}" in
+        none)
+            printf "  Mode     : %b%s%b\n" "${C_YELLOW}" "$(tr_msg mode_none)" "${C_NC}"
+            ;;
+        native)
+            local n_state="${C_RED}$(tr_msg state_stopped)${C_NC}"
+            is_native_service_running && n_state="${C_GREEN}$(tr_msg state_running)${C_NC}"
+            local n_summary=""
+            n_summary="$(
+                load_config >/dev/null 2>&1 || exit 0
+                printf "%s | %s | %s:%s" "${DESKTOP_UI:-?}" "${CONN_MODE:-?}" "${BIND_ADDR:-?}" "${PORT:-?}"
+            )"
+            printf "  Mode     : %b%s%b\n" "${C_GREEN}" "$(tr_msg mode_native_lbl)" "${C_NC}"
+            printf "  Host     : %s | %b\n" "${n_summary}" "${n_state}"
+            ;;
+        docker)
+            local total_cnt run_cnt
+            total_cnt="$(count_docker_instances)"
+            run_cnt="$(count_running_docker_instances)"
+            printf "  Mode     : %b%s%b (%s/%s %s)\n" \
+                "${C_GREEN}" "$(tr_msg mode_docker_lbl)" "${C_NC}" "${run_cnt}" "${total_cnt}" "$(tr_msg state_running)"
+            if [[ -n "${DVC_CURRENT_INSTANCE:-}" ]]; then
+                local d_state="${C_RED}$(tr_msg state_stopped)${C_NC}"
+                is_docker_instance_running "${DVC_CURRENT_INSTANCE}" && d_state="${C_GREEN}$(tr_msg state_running)${C_NC}"
+                local d_summary=""
+                d_summary="$(
+                    load_instance_config "${DVC_CURRENT_INSTANCE}" >/dev/null 2>&1 || exit 0
+                    if [[ "${CONN_MODE:-}" == "web" && ( "${WEB_TLS_MODE:-none}" == "domain" || "${WEB_TLS_MODE:-none}" == "ip-cert" ) ]]; then
+                        printf "%s | %s (%s) | %s:%s" "${DESKTOP_UI:-?}" "${CONN_MODE:-?}" "${WEB_TLS_MODE}" "${WEB_DOMAIN:-?}" "${PORT:-?}"
+                    else
+                        printf "%s | %s | %s:%s" "${DESKTOP_UI:-?}" "${CONN_MODE:-?}" "${BIND_ADDR:-?}" "${PORT:-?}"
+                    fi
+                )"
+                printf "  Selected : %b[%s]%b %s | %b\n" "${C_YELLOW}" "${DVC_CURRENT_INSTANCE}" "${C_NC}" "${d_summary}" "${d_state}"
+            fi
+            ;;
+    esac
+
+    printf "  Host RAM : %sMB / %sMB   Swap: %sMB / %sMB\n" "${ram_used}" "${ram_total}" "${swap_used}" "${swap_total}"
+    printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+}
+
+interactive_control_panel() {
+    init_language "true"
+
+    while true; do
+        local mode
+        mode="$(detect_runtime_mode)"
+        print_panel_header "${mode}"
+
         local choice=""
-        read -r -p "請選擇操作 [0-9]: " choice
-        case "${choice}" in
-            1) cmd_status || true ;;
-            2) cmd_restart || true ;;
-            3) cmd_reset_session || true ;;
-            4) cmd_fix_firefox || true ;;
-            5) cmd_passwd || true ;;
-            6) cmd_change_port || true ;;
-            7) cmd_logs 40 || true ;;
-            8) exec bash "${BASE_DIR}/install.sh" ;;
-            9) cmd_uninstall; exit 0 ;;
-            0) exit 0 ;;
-            *) log_warn "無效選項，請輸入 0～9。" ;;
+        case "${mode}" in
+            none)
+                printf "  1) %s\n" "$(tr_msg menu_deploy_native)"
+                printf "  2) %s\n" "$(tr_msg menu_deploy_docker)"
+                printf "  3) %s\n" "$(tr_msg menu_update)"
+                printf "  4) %s\n" "$(tr_msg menu_lang)"
+                printf "  0) %s\n" "$(tr_msg menu_exit)"
+                printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+
+                read -r -p "$(tr_msg prompt_choice) [0-4]: " choice
+                case "${choice}" in
+                    1) require_root; bash "${BASE_DIR}/install.sh" --lang "${DVC_LANG}" --mode native --lock-mode || true; pause_prompt ;;
+                    2) require_root; bash "${BASE_DIR}/install.sh" --lang "${DVC_LANG}" --mode docker --lock-mode || true; pause_prompt ;;
+                    3) run_self_update || true; pause_prompt ;;
+                    4) prompt_select_language "true" ;;
+                    0) exit 0 ;;
+                    *) log_warn "$(tr_msg err_invalid_choice)" ;;
+                esac
+                ;;
+
+            native)
+                # Standard (Native) mode: Docker multi-instance options are automatically filtered out
+                printf "  1) %s\n" "$(tr_msg menu_status_conn)"
+                printf "  2) %s\n" "$(tr_msg menu_manage_inst)"
+                printf "  3) %s\n" "$(tr_msg menu_reconfig_native)"
+                printf "  4) %s\n" "$(tr_msg menu_to_docker)"
+                printf "  5) %s\n" "$(tr_msg menu_clean)"
+                printf "  6) %s\n" "$(tr_msg menu_update)"
+                printf "  7) %s\n" "$(tr_msg menu_lang)"
+                printf "  0) %s\n" "$(tr_msg menu_exit)"
+                printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+
+                read -r -p "$(tr_msg prompt_choice) [0-7]: " choice
+                case "${choice}" in
+                    1) cmd_status || true; pause_prompt ;;
+                    2) submenu_manage_host ;;
+                    3) require_root; bash "${BASE_DIR}/install.sh" --lang "${DVC_LANG}" --mode native --lock-mode || true; pause_prompt ;;
+                    4)
+                        require_root
+                        if prompt_yes_no "Switch from Standard (Native) mode to Docker (Multi-Instance) mode? Native services will be stopped." "y"; then
+                            bash "${BASE_DIR}/install.sh" --lang "${DVC_LANG}" --mode docker --lock-mode || true
+                        fi
+                        pause_prompt
+                        ;;
+                    5) submenu_clean_data ;;
+                    6) run_self_update || true; pause_prompt ;;
+                    7) prompt_select_language "true" ;;
+                    0) exit 0 ;;
+                    *) log_warn "$(tr_msg err_invalid_choice)" ;;
+                esac
+                ;;
+
+            docker)
+                # Docker Multi-Instance mode: full instance creation, switching, and management enabled
+                printf "  1) %s\n" "$(tr_msg menu_create_inst)"
+                printf "  2) %s [%s]\n" "$(tr_msg menu_switch_inst)" "${DVC_CURRENT_INSTANCE:-none}"
+                printf "  3) %s [%s]\n" "$(tr_msg menu_manage_inst)" "${DVC_CURRENT_INSTANCE:-none}"
+                printf "  4) %s\n" "$(tr_msg menu_list_inst)"
+                printf "  5) %s\n" "$(tr_msg menu_to_native)"
+                printf "  6) %s\n" "$(tr_msg menu_clean)"
+                printf "  7) %s\n" "$(tr_msg menu_update)"
+                printf "  8) %s\n" "$(tr_msg menu_lang)"
+                printf "  0) %s\n" "$(tr_msg menu_exit)"
+                printf "%b================================================================%b\n" "${C_CYAN}" "${C_NC}"
+
+                read -r -p "$(tr_msg prompt_choice) [0-8]: " choice
+                case "${choice}" in
+                    1) require_root; bash "${BASE_DIR}/install.sh" --lang "${DVC_LANG}" --mode docker --lock-mode || true; pause_prompt ;;
+                    2) cmd_switch_instance || true ;;
+                    3) submenu_manage_host ;;
+                    4) cmd_list_instances || true; pause_prompt ;;
+                    5)
+                        require_root
+                        if prompt_yes_no "Switch from Docker mode to Standard (Native) mode? All running DVC-Fast containers will be stopped." "n"; then
+                            bash "${BASE_DIR}/install.sh" --lang "${DVC_LANG}" --mode native --lock-mode || true
+                        fi
+                        pause_prompt
+                        ;;
+                    6) submenu_clean_data ;;
+                    7) run_self_update || true; pause_prompt ;;
+                    8) prompt_select_language "true" ;;
+                    0) exit 0 ;;
+                    *) log_warn "$(tr_msg err_invalid_choice)" ;;
+                esac
+                ;;
         esac
     done
 }
 
 show_help() {
     cat <<EOF
-DVC-Fast 管理指令 v${DVC_VERSION}
+DVC-Fast Control Panel & CLI v${DVC_VERSION}
 
-用法：
-  sudo dvc-fast                            開啟互動式維運管理選單
-  sudo dvc-fast status                     檢視服務狀態、記憶體與連線資訊
-  sudo dvc-fast restart                    重新啟動桌面與遠端連線服務
-  sudo dvc-fast reset-session              強制清理卡死的使用者桌面工作階段
-  sudo dvc-fast fix-firefox                強制關閉 Firefox 並刪除 .parentlock 鎖定檔
-  sudo dvc-fast passwd [--stdin]           修改遠端桌面登入密碼
-  sudo dvc-fast port <埠號> [綁定IP]       修改連接埠與監聽位址並同步更新防火牆
-  sudo dvc-fast logs [行數]                查看服務日誌（預設 40 行）
-  sudo dvc-fast reconfigure                重新啟動完整部署精靈
-  sudo dvc-fast uninstall [--purge] [-y]   卸載 DVC-Fast
-  dvc-fast --version                       顯示版本號
+Usage:
+  sudo DVC-Fast                            Open interactive SSH Control Panel (3X-UI style)
+  sudo dvc-fast                            Alias for DVC-Fast
+
+Subcommands:
+  install [install.sh options...]          Run deployment wizard / create new host
+  list                                     List all Docker instances (Docker mode)
+  use <instance>                           Switch active Docker instance
+  status [instance]                        Show live status and connection details
+  start | stop | restart [instance]        Control desktop & connection services
+  reset-session [instance]                 Force-reset frozen desktop session
+  fix-firefox [instance]                   Kill hung Firefox & clear .parentlock
+  passwd [--stdin] [instance]              Change desktop login password
+  port [NEW_PORT] [BIND] [instance]        Modify port / bind address / Web HTTPS mode
+  logs [lines] [instance]                  Show recent service / container logs
+  delete <instance> [--purge] [-y]         Delete a single Docker instance
+  update [tag|main]                        Check & update DVC-Fast from GitHub (no git needed)
+  lang [en|zh-TW|zh-CN]                    Change interactive UI language
+  reconfigure                              Re-run full installer wizard
+  uninstall [--purge] [-y]                 Uninstall DVC-Fast cleanly
+  --version                                Show version
 EOF
 }
 
@@ -364,27 +895,46 @@ main() {
     local subcmd="${1:-}"
     if [[ -z "${subcmd}" ]]; then
         if [[ -t 0 ]]; then
-            interactive_menu
+            interactive_control_panel
         else
             show_help
         fi
         exit 0
     fi
 
+    init_language "false"
     shift
     case "${subcmd}" in
+        install)        require_root; exec bash "${BASE_DIR}/install.sh" "$@" ;;
+        list|ls)        cmd_list_instances "$@" ;;
+        use|switch)     cmd_switch_instance "$@" ;;
         status)         cmd_status "$@" ;;
-        restart)        cmd_restart "$@" ;;
+        start)          cmd_service_action start "$@" ;;
+        stop)           cmd_service_action stop "$@" ;;
+        restart)        cmd_service_action restart "$@" ;;
         reset-session)  cmd_reset_session "$@" ;;
-        fix-firefox)    cmd_fix_firefox "$@" ;;
+        fix-firefox)    cmd_fix_firefox "${1:-}" "false" ;;
         passwd)         cmd_passwd "$@" ;;
-        port)           cmd_change_port "$@" ;;
+        port|network)   cmd_modify_network "$@" ;;
         logs)           cmd_logs "$@" ;;
+        delete|rm)      cmd_delete_instance "$@" ;;
+        update|upgrade) run_self_update "$@" ;;
+        lang)
+            if [[ -n "${1:-}" ]]; then
+                DVC_LANG="$(normalize_lang "$1")" || die "Invalid language: $1 (use en, zh-TW, or zh-CN)"
+                if [[ "${EUID}" -eq 0 ]]; then
+                    save_global_config
+                fi
+                log_ok "Language set to $(lang_display_name "${DVC_LANG}")."
+            else
+                prompt_select_language "true"
+            fi
+            ;;
         reconfigure)    require_root; exec bash "${BASE_DIR}/install.sh" "$@" ;;
         uninstall)      cmd_uninstall "$@" ;;
         -v|--version)   printf "DVC-Fast v%s\n" "${DVC_VERSION}" ;;
         -h|--help|help) show_help ;;
-        *)              die "未知子指令：${subcmd}（請執行 dvc-fast --help 查看說明）" ;;
+        *)              die "Unknown subcommand: ${subcmd} (run DVC-Fast --help)" ;;
     esac
 }
 

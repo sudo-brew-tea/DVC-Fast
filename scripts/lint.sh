@@ -13,8 +13,12 @@ SHELL_FILES=(
     bin/dvc-fast
     docker/entrypoint.sh
     docker/dvc-set-password.sh
+    scripts/bootstrap.sh
     scripts/lint.sh
     lib/common.sh
+    lib/i18n.sh
+    lib/caddy.sh
+    lib/instances.sh
     lib/tui.sh
     lib/swap.sh
     lib/user.sh
@@ -28,6 +32,7 @@ SHELL_FILES=(
     lib/firewall.sh
     lib/verify.sh
     lib/uninstall.sh
+    lib/updater.sh
 )
 
 echo ">>> [1/4] Checking LF line endings..."

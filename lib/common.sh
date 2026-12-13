@@ -10,14 +10,21 @@ if [[ -n "${_DVC_COMMON_LOADED:-}" ]]; then
 fi
 readonly _DVC_COMMON_LOADED=1
 
-readonly DVC_VERSION="1.0.0"
+readonly DVC_VERSION="1.1.0"
+readonly DVC_REPO_SLUG="sudo-brew-tea/DVC-Fast"
 readonly DVC_INSTALL_DIR="/opt/dvc-fast"
 readonly DVC_CONFIG_DIR="/etc/dvc-fast"
+readonly DVC_GLOBAL_CONFIG="/etc/dvc-fast/global.env"
 readonly DVC_CONFIG_FILE="/etc/dvc-fast/config.env"
+readonly DVC_INSTANCES_DIR="/etc/dvc-fast/instances"
 readonly DVC_CERT_DIR="/etc/dvc-fast/certs"
 readonly DVC_CLI_LINK="/usr/local/bin/dvc-fast"
+readonly DVC_CLI_LINK_UPPER="/usr/local/bin/DVC-Fast"
 readonly DVC_DOCKER_DIR="/opt/dvc-fast/docker-runtime"
+readonly DVC_DOCKER_INSTANCES_DIR="/opt/dvc-fast/instances"
 readonly DVC_DATA_DIR="/opt/dvc-fast/data"
+readonly DVC_DATA_INSTANCES_DIR="/opt/dvc-fast/data/instances"
+readonly DVC_CADDY_SNIPPETS_DIR="/etc/caddy/dvc-fast.d"
 
 # ANSI colors (automatically disabled when stdout is not a TTY)
 if [[ -t 1 ]]; then
@@ -83,7 +90,7 @@ die() {
 # ------------------------------------------------------------------------------
 require_root() {
     if [[ "${EUID}" -ne 0 ]]; then
-        die "請使用 root 權限或加上 sudo 執行此腳本（例如：sudo bash install.sh）"
+        die "Root privilege required. Please run with sudo (e.g. sudo DVC-Fast)."
     fi
 }
 
@@ -99,7 +106,7 @@ _DVC_APT_UPDATED=0
 apt_update_once() {
     local force="${1:-false}"
     if [[ "${_DVC_APT_UPDATED}" -eq 0 ]] || [[ "${force}" == "true" ]]; then
-        log_info "正在更新 APT 套件索引..."
+        log_info "Updating APT package index..."
         apt-get update -y
         _DVC_APT_UPDATED=1
     fi
@@ -116,7 +123,7 @@ detect_os() {
     local force_os="${1:-false}"
 
     if [[ ! -r /etc/os-release ]]; then
-        die "無法讀取 /etc/os-release，不支援此作業系統。"
+        die "Cannot read /etc/os-release; unsupported operating system."
     fi
 
     # shellcheck source=/dev/null
@@ -128,10 +135,10 @@ detect_os() {
     HOST_OS_PRETTY="${PRETTY_NAME:-${HOST_OS_ID} ${HOST_OS_VERSION}}"
     HOST_ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
 
-    local id_like="${ID_LIKE:-}"
+    local os_id_like="${ID_LIKE:-}"
     local is_apt_family=false
     if [[ "${HOST_OS_ID}" == "ubuntu" || "${HOST_OS_ID}" == "debian" ]] \
-        || [[ "${id_like}" == *"ubuntu"* || "${id_like}" == *"debian"* ]]; then
+        || [[ "${os_id_like}" == *"ubuntu"* || "${os_id_like}" == *"debian"* ]]; then
         if command -v apt-get >/dev/null 2>&1; then
             is_apt_family=true
         fi
@@ -139,12 +146,12 @@ detect_os() {
 
     if [[ "${is_apt_family}" != "true" ]]; then
         if [[ "${force_os}" == "true" ]]; then
-            log_warn "偵測到非 APT/Debian 系列系統：${HOST_OS_PRETTY}，因啟用 --force-os 將繼續執行。"
+            log_warn "Non-APT/Debian system detected (${HOST_OS_PRETTY}); continuing due to --force-os."
         else
-            die "本工具僅適用於 APT 系列系統（偵測到：${HOST_OS_PRETTY}）。如欲強制執行請加上 --force-os。"
+            die "APT-based Linux required (detected: ${HOST_OS_PRETTY}). Pass --force-os to override."
         fi
     elif [[ "${HOST_OS_ID}" != "ubuntu" ]]; then
-        log_warn "偵測到 ${HOST_OS_PRETTY}：我們在環境測試時，僅做了 Ubuntu 的測試；若是其他作業系統，請自行確認是否能夠正常運行。"
+        log_warn "Detected ${HOST_OS_PRETTY}: environment testing was conducted only on Ubuntu; please verify compatibility on your own."
     fi
 }
 
@@ -152,8 +159,16 @@ get_total_ram_mb() {
     awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "0"
 }
 
+get_used_ram_mb() {
+    free -m 2>/dev/null | awk '/^Mem:/ {print $3}' || echo "0"
+}
+
 get_total_swap_mb() {
     awk '/^SwapTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "0"
+}
+
+get_used_swap_mb() {
+    free -m 2>/dev/null | awk '/^Swap:/ {print $3}' || echo "0"
 }
 
 get_recommended_swap_gb() {
@@ -197,7 +212,7 @@ generate_random_password() {
         pass="$(openssl rand -base64 24 2>/dev/null | tr -dc "${charset}" | head -c "${length}" || true)"
     fi
     if [[ "${#pass}" -lt 8 ]]; then
-        die "無法產生隨機密碼，請手動指定密碼。"
+        die "Unable to generate a random password; please set one manually."
     fi
     printf "%s" "${pass}"
 }
@@ -226,22 +241,42 @@ validate_conn_mode() {
     esac
 }
 
+validate_web_tls_mode() {
+    case "${1:-}" in
+        none|selfsigned|domain|ip-cert) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_ipv4() {
+    local ip="${1:-}"
+    [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+validate_domain() {
+    local dom="${1:-}"
+    # Basic RFC-1123 hostname check (must contain at least one dot, no spaces or schemes)
+    [[ "${dom}" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]
+}
+
 validate_bind_addr() {
     case "${1:-}" in
         0.0.0.0|127.0.0.1) return 0 ;;
         *)
-            if [[ "${1:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-                return 0
-            fi
-            return 1
+            validate_ipv4 "${1:-}"
+            return $?
             ;;
     esac
 }
 
 validate_port() {
     local port="${1:-}"
+    local allow_443="${2:-false}"
     if [[ ! "${port}" =~ ^[0-9]+$ ]]; then
         return 1
+    fi
+    if [[ "${allow_443}" == "true" && "${port}" -eq 443 ]]; then
+        return 0
     fi
     if (( port < 1024 || port > 65535 )); then
         return 1
@@ -279,12 +314,33 @@ resolve_vnc_internal_port() {
         fi
     done
 
-    # Fallback port if 5901..5999 are all occupied
     if [[ "${external_port}" == "5901" ]]; then
         printf "15901"
     else
         printf "5901"
     fi
+}
+
+# Allocate a free loopback port for Caddy -> noVNC backend proxying
+allocate_web_backend_port() {
+    local preferred="${1:-16080}"
+    local exclude_port="${2:-}"
+
+    if [[ -n "${preferred}" && "${preferred}" != "${exclude_port}" ]] \
+        && ! is_port_in_use "${preferred}"; then
+        printf "%s" "${preferred}"
+        return 0
+    fi
+
+    local p
+    for (( p = 16080; p <= 16999; p++ )); do
+        if [[ "${p}" != "${exclude_port}" ]] && ! is_port_in_use "${p}"; then
+            printf "%s" "${p}"
+            return 0
+        fi
+    done
+
+    die "No available loopback port found in range 16080-16999."
 }
 
 validate_username() {
@@ -329,28 +385,76 @@ default_port_for_conn() {
     esac
 }
 
+# Derive legacy boolean WEB_TLS from WEB_TLS_MODE (and vice versa for v1.0.0 compatibility)
+sync_web_tls_vars() {
+    if [[ -z "${WEB_TLS_MODE:-}" ]]; then
+        if [[ "${CONN_MODE:-}" == "web" ]]; then
+            if [[ "${WEB_TLS:-false}" == "true" ]]; then
+                WEB_TLS_MODE="selfsigned"
+            else
+                WEB_TLS_MODE="none"
+            fi
+        else
+            WEB_TLS_MODE="none"
+        fi
+    fi
+
+    if [[ "${WEB_TLS_MODE}" == "none" ]]; then
+        WEB_TLS="false"
+    else
+        WEB_TLS="true"
+    fi
+}
+
 # ------------------------------------------------------------------------------
-# Config Persistence (NEVER stores plaintext passwords)
+# Global & Native Config Persistence (NEVER stores plaintext passwords)
 # ------------------------------------------------------------------------------
+save_global_config() {
+    install -d -m 0750 "${DVC_CONFIG_DIR}"
+    local tmp_cfg="${DVC_GLOBAL_CONFIG}.tmp"
+    cat > "${tmp_cfg}" <<EOF
+# DVC-Fast global preferences (auto-generated)
+DVC_LANG='${DVC_LANG:-en}'
+DVC_ACTIVE_MODE='${DVC_ACTIVE_MODE:-none}'
+DVC_CURRENT_INSTANCE='${DVC_CURRENT_INSTANCE:-}'
+EOF
+    chmod 600 "${tmp_cfg}"
+    mv "${tmp_cfg}" "${DVC_GLOBAL_CONFIG}"
+}
+
+load_global_config() {
+    if [[ ! -r "${DVC_GLOBAL_CONFIG}" ]]; then
+        return 1
+    fi
+    # shellcheck source=/dev/null
+    source "${DVC_GLOBAL_CONFIG}"
+    return 0
+}
+
 save_config() {
+    sync_web_tls_vars
     install -d -m 0750 "${DVC_CONFIG_DIR}"
     local tmp_cfg="${DVC_CONFIG_FILE}.tmp"
     # shellcheck disable=SC2153
     cat > "${tmp_cfg}" <<EOF
 # DVC-Fast deployment metadata (auto-generated; do NOT store plaintext passwords here)
 DVC_VERSION='${DVC_VERSION}'
+INSTANCE_NAME='${INSTANCE_NAME:-native}'
 DEPLOY_MODE='${DEPLOY_MODE}'
 DESKTOP_UI='${DESKTOP_UI}'
 CONN_MODE='${CONN_MODE}'
 BIND_ADDR='${BIND_ADDR}'
 PORT='${PORT}'
 VNC_INTERNAL_PORT='${VNC_INTERNAL_PORT:-5901}'
+WEB_BACKEND_PORT='${WEB_BACKEND_PORT:-16080}'
 RDP_USER='${RDP_USER}'
 GRANT_SUDO='${GRANT_SUDO}'
 SWAP_SIZE_GB='${SWAP_SIZE_GB}'
 INSTALL_FIREFOX='${INSTALL_FIREFOX}'
 ENABLE_DUMMY_AUDIO='${ENABLE_DUMMY_AUDIO}'
 WEB_TLS='${WEB_TLS}'
+WEB_TLS_MODE='${WEB_TLS_MODE:-none}'
+WEB_DOMAIN='${WEB_DOMAIN:-}'
 VNC_RESOLUTION='${VNC_RESOLUTION}'
 HOST_OS_ID='${HOST_OS_ID}'
 HOST_OS_VERSION='${HOST_OS_VERSION}'
@@ -367,5 +471,6 @@ load_config() {
     fi
     # shellcheck source=/dev/null
     source "${DVC_CONFIG_FILE}"
+    sync_web_tls_vars
     return 0
 }

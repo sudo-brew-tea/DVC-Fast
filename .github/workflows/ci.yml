@@ -42,12 +42,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Native & Docker dry-run across UIs and protocols
+      - name: Verify Native, Docker Multi-Instance & Web HTTPS dry-run
         run: |
-          bash install.sh --non-interactive --dry-run --mode native --ui openbox --conn xrdp --bind 127.0.0.1 --port 33899 --user dvcuser --auto-pass
-          bash install.sh --non-interactive --dry-run --mode native --ui lxde --conn vnc --bind 0.0.0.0 --port 59011 --user dvcuser --auto-pass
-          bash install.sh --non-interactive --dry-run --mode native --ui xfce4 --conn web --bind 0.0.0.0 --port 6080 --web-tls true --user dvcuser --auto-pass
-          bash install.sh --non-interactive --dry-run --mode docker --ui lxde --conn web --bind 127.0.0.1 --port 6080 --user dvcuser --auto-pass
+          bash install.sh --non-interactive --dry-run --lang en --mode native --ui openbox --conn xrdp --bind 127.0.0.1 --port 33899 --user dvcuser --auto-pass
+          bash install.sh --non-interactive --dry-run --lang zh-TW --mode native --ui lxde --conn vnc --bind 0.0.0.0 --port 59011 --user dvcuser --auto-pass
+          bash install.sh --non-interactive --dry-run --lang zh-CN --mode native --ui xfce4 --conn web --web-tls-mode domain --web-domain desk.example.com --port 443 --user dvcuser --auto-pass
+          bash install.sh --non-interactive --dry-run --lang en --mode docker --instance desk1 --ui lxde --conn web --web-tls-mode ip-cert --web-domain 203.0.113.10 --port 6443 --user dvcuser --auto-pass
+          bash install.sh --non-interactive --dry-run --lang en --mode docker --instance desk2 --ui openbox --conn web --web-tls-mode selfsigned --bind 0.0.0.0 --port 6080 --user dvcuser --auto-pass
 
   docker-build-smoke:
     name: Docker Image Build Smoke Test (${{ matrix.base }} / ${{ matrix.ui }} / ${{ matrix.conn }})

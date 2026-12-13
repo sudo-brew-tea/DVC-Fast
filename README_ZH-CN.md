@@ -1,11 +1,11 @@
 # DVC-Fast
 
-**轻量级 Linux 图形桌面一键部署与管理工具**
+**轻量级 Linux 图形桌面一键部署与 SSH 交互控制面板**
 
 [English](README.md) | [繁體中文](README_ZH-TW.md) | **简体中文**  
-**概览：** Native / Docker 双模式 · Openbox / LXDE / XFCE4 · xRDP / TigerVNC / 浏览器 (noVNC) · 授权：[GPL-3.0](LICENSE)
+**概览：** 一般模式 (Native) / Docker 模式（可多开） · Openbox / LXDE / XFCE4 · xRDP / TigerVNC / 浏览器 (noVNC + Caddy HTTPS) · 授权：[GPL-3.0](LICENSE)
 
-`DVC-Fast` 提供**纯终端交互菜单**与**命令行自动化参数**，让你在低配云端主机上快速部署干净、安全、可自选 UI 与连接协议的 Linux 远程桌面环境，同时内置日常运维指令 `dvc-fast`。
+`DVC-Fast` 提供零外部依赖的**三语 SSH 交互控制面板**（在终端直接输入 `sudo DVC-Fast`，类似 `3x-ui` 的操作体验）与完整命令行参数，让你在低配云端主机上快速部署、切换与管理多台轻量 Linux 远程桌面。
 
 ---
 
@@ -19,23 +19,30 @@
 
 ## 核心特色
 
-- **纯终端交互菜单**：零外部 TUI 套件依赖，通过 SSH 即可一步步选择所有项目；亦完整支持 `--non-interactive` 命令行参数与 `--dry-run` 预演验证。
+- **本地 SSH 交互控制面板（`DVC-Fast` / `dvc-fast`）**：
+  - 随时在 SSH 输入 `sudo DVC-Fast` 即可一站完成：快速创建新机、切换不同主机、管理在线主机与参数修改、切换一般／Docker 模式、清除数据／缓存／卸载、更改语言与检查更新。
+  - **自动检测模式与动态菜单过滤**：自动识别当前处于「尚未部署」、「一般模式 (Native)」或「Docker 模式（可多开）」，自动隐藏当前模式无效的功能选项。
+- **三语终端菜单（`1` English / `2` 繁體中文 / `3` 简体中文）**：
+  - 首次启动可选语言，也可随时在主菜单更改并持久化保存，支持 `--lang en|zh-TW|zh-CN`。
+- **双部署模式**：
+  - **1. 一般模式 (Native)**：直接部署于宿主机，内存开销最低（推荐 1–2GB VPS）。
+  - **2. Docker 模式（可多开）**：单台 VPS 可创建多组独立容器实例，各自拥有独立名称、独立端口（跨实例自动防撞端口）、独立家目录数据卷与独立证书配置。
 - **三款分级桌面 UI 自由选择**：
-  - **Openbox（极简）**：约 120–180 MB RAM，预先配置 `tint2` 任务栏、右键菜单、文件管理器与终端，开箱即用。
-  - **LXDE（轻量推荐）**：约 200–300 MB RAM，基于精简 `lxde-core`，稳定省资源。
-  - **XFCE4（完整）**：约 350–500 MB RAM，操作体验完整，自动移除容易锁死远程画面的屏幕保护程序。
-- **三种远程连接协议**：
-  - **xRDP**：Windows 内置远程桌面 (`mstsc`) / macOS Windows App 直连，流畅度最佳。
-  - **VNC (TigerVNC)**：跨平台轻量直连，采用跨版本一致的 `Xtigervnc` 封装并支持动态窗口缩放。
-  - **Web（浏览器远程桌面）**：内部 `127.0.0.1` TigerVNC + `noVNC` + `websockify`，免安装任何软件开浏览器即可连接，并支持自动生成自签 HTTPS/TLS 证书与浏览器窗口自适应分辨率。
-- **Native / Docker 双模式对等支持**：
-  - **原生模式 (Native)**：直接部署于宿主机，内存开销最低。
-  - **Docker 模式**：使用项目内置多变体 `Dockerfile` 与 `docker compose` 隔离环境（含 `shm_size: 1gb` 防浏览器标签页崩溃、家目录持久化、零明文密码环境变量）。
+  - **Openbox（极简）**：约 120–180 MB RAM，预先配置 `tint2` 任务栏、右键菜单、文件管理器与终端。
+  - **LXDE（轻量推荐）**：约 200–300 MB RAM，基于精简 `lxde-core`。
+  - **XFCE4（完整）**：约 350–500 MB RAM，自动移除容易锁死远程画面的屏幕保护程序。
+- **三种远程连接协议 + 完整 Web HTTPS 证书方案**：
+  - **xRDP**：Windows 内置远程桌面 (`mstsc`) / macOS Windows App 直连。
+  - **VNC (TigerVNC)**：跨版本一致的 `Xtigervnc` 封装并支持动态窗口缩放。
+  - **Web（浏览器 noVNC）** 支持 **4 种 TLS 证书模式**：
+    1. **自签证书 HTTPS**（免域名、免 80 端口即开即用）
+    2. **真实域名自动 HTTPS**（Caddy + Let's Encrypt 免费正式证书与自动续签）
+    3. **公网 IP 正式证书**（Caddy + Let's Encrypt 6 天 `shortlived` IP 证书自动续签）
+    4. **纯 HTTP**（适合 `127.0.0.1` SSH 隧道或外接反向代理）
+- **免预装 `git` 一行远程安装 + 内置更新**：
+  - 只需 `curl` 或 `wget` 即可自动拉取最新版本，并通过 `sudo DVC-Fast update` 无损更新脚本（不影响任何配置与用户数据）。
 - **实战优化与安全防呆**：
-  - 自动封锁 Ubuntu Snap 过渡版 Firefox，改装 Mozilla 官方原生 `.deb` 版并应用无 GPU 远程桌面性能策略。
-  - 智能 Swap 检查（防卸载触发 OOM）与 `vm.swappiness=20` 调优。
-  - 虚拟音频设备（Dummy Audio Sink），兼容 PulseAudio 与 PipeWire-Pulse，避免无声卡 VPS 跑网页影音异常。
-  - 显式 IPv4 绑定（完整兼容停用 IPv6 的主机）、自动停用 VPS 无用硬件服务（且绝不当下中断 `NetworkManager` 影响 SSH）、Polkit 弹窗修复与部署后自动自检。
+  - 封锁 Ubuntu Snap Firefox 并改装 Mozilla 原生 `.deb` 版与无 GPU 策略调优、OOM 防护智能 Swap (`vm.swappiness=20`)、`flock` 防并发虚拟音频设备（兼容 PulseAudio / PipeWire-Pulse）、显式 IPv4 绑定、Polkit 弹窗修复与自动停用 VPS 无用硬件服务（绝不当下停止 `NetworkManager`）。
 
 ---
 
@@ -47,7 +54,25 @@
 
 ## 快速开始
 
-### 1. 下载并启动交互菜单（推荐）
+### 方式一：一行远程安装（免预装 `git`，最推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sudo-brew-tea/DVC-Fast/main/scripts/bootstrap.sh | sudo bash
+```
+
+或指定特定 Release 版本（以 root 执行）：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/sudo-brew-tea/DVC-Fast/main/scripts/bootstrap.sh) v1.1.0
+```
+
+安装完成后，随时在 SSH 输入以下指令即可打开控制面板：
+
+```bash
+sudo DVC-Fast
+```
+
+### 方式二：手动克隆仓库
 
 ```bash
 git clone https://github.com/sudo-brew-tea/DVC-Fast.git
@@ -55,30 +80,23 @@ cd DVC-Fast
 sudo bash install.sh
 ```
 
-交互菜单将依次引导配置：
-1. **部署模式**：原生模式 (`native`) / Docker 模式 (`docker`)
-2. **图形桌面 UI**：`Openbox` / `LXDE` / `XFCE4`
-3. **远程连接模式**：`xRDP` / `VNC` / `Web（浏览器）`
-4. **网络与安全**：监听地址（`0.0.0.0` 公网 / `127.0.0.1` SSH 隧道）、自定义端口、Web 自签 HTTPS、初始分辨率
-5. **账号与密码**：自定义非 root 账号、自动生成随机强密码或手动隐藏输入、最小权限 `sudo` 开关
-6. **系统附属组件**：智能 Swap 大小、原生 `.deb` Firefox、虚拟音频设备
-
-### 2. 非交互命令行部署示例
+### 方式三：非交互命令行部署示例
 
 ```bash
-# 示例 A：原生模式 + LXDE + xRDP + SSH 隧道纯本地安全模式（自动生成密码）
-sudo bash install.sh --non-interactive \
+# 示例 A：一般模式 (Native) + LXDE + xRDP + SSH 隧道纯本地安全模式
+sudo bash install.sh --non-interactive --lang zh-CN \
   --mode native --ui lxde --conn xrdp \
   --bind 127.0.0.1 --port 33899 --user dvcuser --auto-pass
 
-# 示例 B：Docker 模式 + XFCE4 + 浏览器远程桌面 (HTTPS) + 自定义端口 6443
-printf '%s\n' 'MyStrong8' | sudo bash install.sh --non-interactive \
-  --mode docker --ui xfce4 --conn web \
-  --bind 0.0.0.0 --port 6443 --web-tls true --pass-stdin
+# 示例 B：Docker 多开模式 + XFCE4 + Web 真实域名自动 HTTPS (Caddy)
+printf '%s\n' 'MyStrong8' | sudo bash install.sh --non-interactive --lang zh-CN \
+  --mode docker --instance desk1 --ui xfce4 --conn web \
+  --web-tls-mode domain --web-domain desk.example.com --port 443 --pass-stdin
 
-# 示例 C：仅验证环境与参数（不修改主机）
-bash install.sh --non-interactive --dry-run \
-  --mode native --ui openbox --conn vnc --port 59011 --auto-pass
+# 示例 C：Docker 多开模式 + Openbox + Web 公网 IP 证书 (Caddy ACME)
+sudo bash install.sh --non-interactive --lang zh-CN \
+  --mode docker --instance desk2 --ui openbox --conn web \
+  --web-tls-mode ip-cert --web-domain 203.0.113.10 --port 6443 --auto-pass
 ```
 
 完整参数请执行 `bash install.sh --help` 查看。
@@ -88,41 +106,45 @@ bash install.sh --non-interactive --dry-run \
 ## 远程连接方式
 
 ### 公网模式 (`0.0.0.0`)
-请务必在云服务商后台（安全组 / 防火墙）放行你设置的 TCP 端口：
-- **xRDP**：打开 Windows「远程桌面连接」或 macOS「Windows App」，输入 `VPS_IP:端口`，Session 选 `Xorg`。
-- **VNC**：使用 TigerVNC / RealVNC Viewer 连接 `VPS_IP:端口`。
-- **Web**：浏览器打开 `https://VPS_IP:端口/`（如使用自签证书，首次点击「高级 → 继续前往」即可）。
+请务必在云服务商后台安全组放行所选的 TCP 端口（若使用 Caddy 真实域名或公网 IP 证书，请一并放行 **TCP 80** 供 ACME 验证）：
+- **xRDP**：Windows 远程桌面 (`mstsc`) / macOS Windows App 连接 `VPS_IP:端口`（Session 选 `Xorg`）。
+- **VNC**：TigerVNC / RealVNC Viewer 连接 `VPS_IP:端口`。
+- **Web**：浏览器打开 `https://<域名或IP>/`（443 端口）或 `https://<域名或IP>:<端口>/`。
 
 ### 纯本地安全模式 (`127.0.0.1`，最推荐)
-不对外暴露任何远程桌面端口，先在本地终端建立 SSH 加密隧道：
+零公网暴露，先在本地终端建立 SSH 隧道：
 
 ```bash
-# 以 xRDP (端口 33899) 为例：
 ssh -N -L 13389:127.0.0.1:33899 root@你的VPS_IP -p 22
 ```
 
-接着本地客户端直接连接 `127.0.0.1:13389` 即可（Web 模式则打开 `http://127.0.0.1:16080/`）。
+再于本地连接 `127.0.0.1:13389`（Web 模式打开 `http://127.0.0.1:16080/`）。
 
-> **VNC / Web 密码提示**：标准 VNC (`VncAuth`) 协议仅验证密码前 8 个字符，部署完成界面与交互向导均会明确提醒。
+> **VNC / Web 密码提示**：标准 VNC (`VncAuth`) 协议仅验证密码前 8 个字符。
 
 ---
 
-## 日常运维工具 (`dvc-fast`)
+## SSH 控制面板与管理指令 (`DVC-Fast`)
 
-安装完成后会自动注册全局指令 `dvc-fast`，执行 `sudo dvc-fast` 即可进入交互管理菜单，或直接使用子指令：
+执行 `sudo DVC-Fast`（或 `sudo dvc-fast`）打开交互面板，或直接使用子指令：
 
 | 指令 | 功能说明 |
 | :--- | :--- |
-| `sudo dvc-fast` | 打开交互式运维管理菜单 |
-| `sudo dvc-fast status` | 查看部署模式、监听端口、服务状态、内存与连接信息 |
-| `sudo dvc-fast restart` | 重新启动远程桌面服务（兼容 Native 与 Docker） |
-| `sudo dvc-fast reset-session` | 强制重置卡死的桌面会话（解决黑屏／冻结） |
-| `sudo dvc-fast fix-firefox` | 强制结束卡死的 Firefox 并清除 `.parentlock` 锁定文件 |
-| `sudo dvc-fast passwd [--stdin]` | 修改登录密码（同时同步 Linux / VNC / Docker 凭据） |
-| `sudo dvc-fast port <端口> [IP]` | 即时切换端口或 `0.0.0.0` / `127.0.0.1` 并更新防火墙 |
-| `sudo dvc-fast logs [行数]` | 查看最近服务日志 |
-| `sudo dvc-fast reconfigure` | 重新启动安装向导（切换 UI、协议或 Native/Docker 模式） |
-| `sudo dvc-fast uninstall [--purge] [-y]` | 安全卸载 DVC-Fast（加 `--purge` 一并删除数据目录） |
+| `sudo DVC-Fast` | 打开自动检测模式的 SSH 交互控制面板 |
+| `sudo DVC-Fast install` | 启动部署向导／快速创建新机 |
+| `sudo DVC-Fast list` | 列出所有 Docker 主机实例、状态、UI、协议与端口 |
+| `sudo DVC-Fast use <实例名>` | 切换当前操作的 Docker 主机 |
+| `sudo DVC-Fast status [实例名]` | 查看详细状态、内存与连接信息 |
+| `sudo DVC-Fast start\|stop\|restart [实例名]` | 启动／停止／重启主机服务 |
+| `sudo DVC-Fast reset-session [实例名]` | 强制重置卡死的桌面会话 |
+| `sudo DVC-Fast fix-firefox [实例名]` | 强制关闭 Firefox 并删除 `.parentlock` 锁定文件 |
+| `sudo DVC-Fast passwd [--stdin] [实例名]` | 修改桌面登录密码 |
+| `sudo DVC-Fast port [端口] [IP] [实例名]` | 修改端口、监听模式或 Web HTTPS 证书模式 |
+| `sudo DVC-Fast logs [行数] [实例名]` | 查看最近服务、容器与 Caddy 日志 |
+| `sudo DVC-Fast delete <实例名> [--purge]` | 删除单个 Docker 实例 |
+| `sudo DVC-Fast update [版本\|main]` | 检查并从 GitHub 更新脚本（免 `git`） |
+| `sudo DVC-Fast lang [en\|zh-TW\|zh-CN]` | 切换终端界面语言 |
+| `sudo DVC-Fast uninstall [--purge] [-y]` | 安全卸载 DVC-Fast |
 
 ---
 
@@ -130,29 +152,34 @@ ssh -N -L 13389:127.0.0.1:33899 root@你的VPS_IP -p 22
 
 ```text
 DVC-Fast/
-├── install.sh                 # 主部署入口（交互菜单 + CLI 参数 + --dry-run）
+├── install.sh                 # 核心部署入口（交互向导 + CLI 参数 + --dry-run）
 ├── bin/
-│   └── dvc-fast               # 全局运维管理 CLI 与交互菜单
+│   └── dvc-fast               # 统一 SSH 控制面板与 CLI（注册为 DVC-Fast 与 dvc-fast）
 ├── lib/
-│   ├── common.sh              # 公共常量、OS 检测、参数校验、配置持久化
+│   ├── common.sh              # 公共常量、OS 检测、参数校验、全局／原生配置
+│   ├── i18n.sh                # 三语界面引擎（1=en, 2=zh-TW, 3=zh-CN）
+│   ├── caddy.sh               # Caddy 安装与模块化域名／公网 IP 证书管理
+│   ├── instances.sh           # Docker 多实例注册表、旧版迁移与模式自动检测
 │   ├── tui.sh                 # 零依赖纯终端交互向导
-│   ├── swap.sh                # 智能 Swap 管理（OOM 防护 + swappiness）
+│   ├── swap.sh                # OOM 防护智能 Swap 与 swappiness 调优
 │   ├── user.sh                # 桌面账号与最小权限管理
 │   ├── browser.sh             # Mozilla 原生 .deb Firefox（封锁 Snap）与策略调优
-│   ├── audio.sh               # 无声卡虚拟音频 (Dummy Audio Sink)
+│   ├── audio.sh               # flock 防并发无声卡虚拟音频设备
 │   ├── desktop.sh             # Openbox / LXDE / XFCE4 配置、Polkit 修复与精简
-│   ├── conn_xrdp.sh           # xRDP 配置（awk 状态机 + IPv4 显式绑定）
-│   ├── conn_vnc.sh            # TigerVNC 配置（跨版本 Xtigervnc 封装）
-│   ├── conn_web.sh            # noVNC + websockify + 自动自签 HTTPS
-│   ├── docker_mode.sh         # Docker Engine 安装与 Compose 生命周期管理
-│   ├── firewall.sh            # UFW / iptables 防火墙管理
-│   ├── verify.sh              # 部署后自检与连接信息摘要
-│   └── uninstall.sh           # 安全卸载模块
+│   ├── conn_xrdp.sh           # xRDP 配置（INI 状态机 + 显式 IPv4）
+│   ├── conn_vnc.sh            # TigerVNC 配置（Xtigervnc 封装 + Restart=always）
+│   ├── conn_web.sh            # noVNC + websockify + Caddy HTTPS 整合
+│   ├── docker_mode.sh         # Docker Engine 安装与多实例 Compose 管理
+│   ├── firewall.sh            # UFW / iptables 防火墙管理（含 ACME 80 端口）
+│   ├── verify.sh              # 部署后自检（端口／服务／Caddy）与连接摘要
+│   ├── uninstall.sh           # 多实例与原生模式安全卸载模块
+│   └── updater.sh             # 免 git Tarball 在线更新模块
 ├── docker/
 │   ├── Dockerfile             # 多变体桌面镜像（3 种 UI × 3 种协议）
 │   ├── entrypoint.sh          # 无 systemd 容器入口与进程监管
 │   └── dvc-set-password.sh    # stdin 免明文凭据注入工具
 ├── scripts/
+│   ├── bootstrap.sh           # 免 git 一行远程安装引导脚本
 │   └── lint.sh                # 语法、换行符与静态规则检查脚本
 └── .github/workflows/ci.yml   # GitHub Actions 自动化验证流水线
 ```
@@ -180,12 +207,13 @@ DVC-Fast/
 本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 授权，详见 [LICENSE](LICENSE)。
 
 ### 第三方组件声明
-`DVC-Fast` 仅为自动化部署与配置工具，**本仓库未内嵌、修改或重新分发任何第三方软件的二进制文件或源码**。部署过程中，所有软件均由用户主机直接从各自官方软件源（如 Ubuntu、Debian、Mozilla、Docker）下载安装，并各自受其上游授权协议规范，包括但不限于：
+`DVC-Fast` 仅为自动化部署与配置工具，**本仓库未内嵌、修改或重新分发任何第三方软件的二进制文件或源码**。部署过程中，所有软件均由用户主机直接从各自官方软件源（如 Ubuntu、Debian、Mozilla、Caddy、Docker）下载安装，并各自受其上游授权协议规范，包括但不限于：
 
 - **xRDP / xorgxrdp** — Apache License 2.0
 - **TigerVNC** — GNU GPL v2.0
 - **noVNC** — Mozilla Public License 2.0 (MPL-2.0)
 - **websockify** — GNU LGPL v3.0
+- **Caddy** — Apache License 2.0
 - **Openbox / LXDE / XFCE4** — GNU GPL v2.0（及各子组件授权）
 - **Mozilla Firefox** — Mozilla Public License 2.0 (MPL-2.0)
 - **PulseAudio / PipeWire** — GNU LGPL v2.1+ / MIT
@@ -195,4 +223,4 @@ DVC-Fast/
 *注意：若您自行使用 `docker/Dockerfile` 构建镜像并将成品公开分发至镜像仓库（如 Docker Hub / GHCR），需自行遵循容器内所含各上游软件包之授权规定。*
 
 ### 商标与免责声明
-Ubuntu、Debian、Mozilla Firefox、Docker 等名称均为其各自拥有者之商标或注册商标。本项目为独立开源工具，与上述机构无任何从属或官方背书关系；本软件依 GPL-3.0 条款按「现状（AS IS）」提供，不附带任何明示或默示保证。
+Ubuntu、Debian、Mozilla Firefox、Caddy、Docker 等名称均为其各自拥有者之商标或注册商标。本项目为独立开源工具，与上述机构无任何从属或官方背书关系；本软件依 GPL-3.0 条款按「现状（AS IS）」提供，不附带任何明示或默示保证。

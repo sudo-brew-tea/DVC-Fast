@@ -2,7 +2,11 @@
 # ==============================================================================
 # DVC-Fast Library: conn_web.sh
 # Configures browser-based remote desktop via TigerVNC (localhost-only) +
-# noVNC + websockify with optional auto-generated self-signed HTTPS/TLS.
+# noVNC + websockify, supporting:
+#   - none       : plain HTTP
+#   - selfsigned : OpenSSL SAN self-signed HTTPS directly on websockify
+#   - domain     : Caddy Let's Encrypt auto HTTPS reverse proxy
+#   - ip-cert    : Caddy Let's Encrypt shortlived IP certificate reverse proxy
 # ==============================================================================
 
 if [[ -n "${_DVC_CONN_WEB_LOADED:-}" ]]; then
@@ -18,7 +22,7 @@ generate_web_tls_cert() {
     local key_file="${cert_dir}/server.key"
 
     if [[ -s "${cert_file}" && -s "${key_file}" ]]; then
-        log_info "沿用既有 TLS 憑證：${cert_file}"
+        log_info "Reusing existing TLS certificate: ${cert_file}"
         return 0
     fi
 
@@ -29,7 +33,7 @@ generate_web_tls_cert() {
         san_list="${san_list},IP:${pub_ip}"
     fi
 
-    log_info "正在產生自簽 HTTPS/TLS 憑證 (${san_list})..."
+    log_info "Generating self-signed HTTPS/TLS certificate (${san_list})..."
     openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
         -subj "/CN=dvc-fast" \
         -addext "subjectAltName=${san_list}" \
@@ -38,7 +42,7 @@ generate_web_tls_cert() {
 
     chmod 600 "${key_file}"
     chmod 644 "${cert_file}"
-    log_ok "自簽 TLS 憑證已建立於 ${cert_dir}。"
+    log_ok "Self-signed TLS certificate created in ${cert_dir}."
 }
 
 prepare_novnc_webroot() {
@@ -46,7 +50,7 @@ prepare_novnc_webroot() {
     rm -rf "${webroot}"
     install -d -m 0755 "${webroot}"
 
-    # Symlink all static noVNC assets cleanly from Debian/Ubuntu package dir
+    # Symlink all static noVNC assets cleanly from package directory
     local item
     for item in /usr/share/novnc/*; do
         [[ -e "${item}" ]] || continue
@@ -57,14 +61,14 @@ prepare_novnc_webroot() {
     rm -f "${webroot}/index.html"
     cat > "${webroot}/index.html" <<'EOF'
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="refresh" content="0; url=vnc.html?autoconnect=true&amp;resize=remote&amp;reconnect=true&amp;reconnect_delay=2000" />
   <title>DVC-Fast Web Desktop</title>
 </head>
 <body style="background:#14171d;color:#eceff4;font-family:sans-serif;padding:2rem;">
-  <p>正在前往 DVC-Fast 瀏覽器遠端桌面... 若未自動跳轉請點擊 <a style="color:#60a5fa;" href="vnc.html?autoconnect=true&amp;resize=remote&amp;reconnect=true&amp;reconnect_delay=2000">進入桌面</a>。</p>
+  <p>Connecting to DVC-Fast Web Desktop... <a style="color:#60a5fa;" href="vnc.html?autoconnect=true&amp;resize=remote&amp;reconnect=true&amp;reconnect_delay=2000">Launch Desktop</a></p>
 </body>
 </html>
 EOF
@@ -74,13 +78,15 @@ setup_conn_web() {
     local bind_addr="$1"
     local web_port="$2"
     local vnc_internal_port="$3"
-    local web_tls="$4"
-    local resolution="$5"
-    local ui="$6"
-    local username="$7"
-    local password="$8"
+    local tls_mode="$4"
+    local web_domain="$5"
+    local backend_port="$6"
+    local resolution="$7"
+    local ui="$8"
+    local username="$9"
+    local password="${10}"
 
-    log_step "配置瀏覽器端遠端桌面 noVNC + websockify (${bind_addr}:${web_port})"
+    log_step "Configuring Web Remote Desktop noVNC + websockify (TLS: ${tls_mode})"
 
     # Stop xRDP if switching modes
     local old_unit
@@ -95,17 +101,31 @@ setup_conn_web() {
 
     # Lock internal TigerVNC strictly to 127.0.0.1
     setup_vnc_backend "127.0.0.1" "${vnc_internal_port}" "${resolution}" "${ui}" "${username}" "${password}"
-
     prepare_novnc_webroot
 
     local websockify_bin
     websockify_bin="$(command -v websockify || echo /usr/bin/websockify)"
 
+    local ws_listen=""
     local tls_args=""
-    if [[ "${web_tls}" == "true" ]]; then
-        generate_web_tls_cert "${DVC_CERT_DIR}"
-        tls_args="--cert=${DVC_CERT_DIR}/server.crt --key=${DVC_CERT_DIR}/server.key --ssl-only"
-    fi
+    case "${tls_mode}" in
+        domain|ip-cert)
+            # Caddy terminates TLS publicly and proxies to loopback websockify
+            ws_listen="127.0.0.1:${backend_port}"
+            tls_args=""
+            ;;
+        selfsigned)
+            remove_caddy_site "native"
+            generate_web_tls_cert "${DVC_CERT_DIR}"
+            ws_listen="${bind_addr}:${web_port}"
+            tls_args="--cert=${DVC_CERT_DIR}/server.crt --key=${DVC_CERT_DIR}/server.key --ssl-only"
+            ;;
+        none|*)
+            remove_caddy_site "native"
+            ws_listen="${bind_addr}:${web_port}"
+            tls_args=""
+            ;;
+    esac
 
     cat > /etc/systemd/system/dvc-novnc.service <<EOF
 [Unit]
@@ -115,8 +135,8 @@ Requires=dvc-vnc.service
 
 [Service]
 Type=simple
-ExecStart=${websockify_bin} --web=${DVC_INSTALL_DIR}/novnc-web ${tls_args} ${bind_addr}:${web_port} 127.0.0.1:${vnc_internal_port}
-Restart=on-failure
+ExecStart=${websockify_bin} --web=${DVC_INSTALL_DIR}/novnc-web ${tls_args} ${ws_listen} 127.0.0.1:${vnc_internal_port}
+Restart=always
 RestartSec=3
 
 [Install]
@@ -127,5 +147,9 @@ EOF
     systemctl enable dvc-novnc.service >/dev/null 2>&1
     systemctl restart dvc-novnc.service
 
-    log_ok "瀏覽器遠端桌面 (dvc-novnc.service) 已啟動完成（TLS: ${web_tls}）。"
+    if [[ "${tls_mode}" == "domain" || "${tls_mode}" == "ip-cert" ]]; then
+        setup_caddy_site "native" "${tls_mode}" "${web_domain}" "${web_port}" "${backend_port}"
+    fi
+
+    log_ok "Web remote desktop (dvc-novnc.service) started (TLS mode: ${tls_mode})."
 }

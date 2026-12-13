@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # DVC-Fast Library: firewall.sh
-# Configures UFW / iptables cleanly (pipe-free under pipefail) and handles
-# localhost-only zero-exposure mode + optional iptables persistence.
+# Configures UFW / iptables cleanly (pipe-free under pipefail), supports
+# localhost-only zero-exposure mode and Caddy ACME port 80 rules.
 # ==============================================================================
 
 if [[ -n "${_DVC_FIREWALL_LOADED:-}" ]]; then
@@ -10,17 +10,9 @@ if [[ -n "${_DVC_FIREWALL_LOADED:-}" ]]; then
 fi
 readonly _DVC_FIREWALL_LOADED=1
 
-setup_firewall() {
-    local bind_addr="$1"
-    local port="$2"
-    local deploy_mode="${3:-native}"
-
-    log_step "設定主機防火牆規則 (${bind_addr}:${port})"
-
-    if [[ "${bind_addr}" == "127.0.0.1" ]]; then
-        log_ok "服務僅綁定本機 127.0.0.1:${port}，無需對外放行防火牆連接埠。"
-        return 0
-    fi
+open_single_tcp_port() {
+    local port="$1"
+    local deploy_mode="${2:-native}"
 
     local ufw_handled=false
     if command -v ufw >/dev/null 2>&1; then
@@ -28,13 +20,12 @@ setup_firewall() {
         ufw_status="$(ufw status 2>/dev/null || true)"
         if [[ "${ufw_status}" == *"Status: active"* ]]; then
             ufw allow "${port}/tcp" comment "DVC-Fast" >/dev/null
-            log_ok "已透過 UFW 放行 TCP ${port}。"
+            log_ok "Allowed TCP ${port} via UFW."
             ufw_handled=true
         fi
     fi
 
-    if [[ "${deploy_mode}" == "docker" ]]; then
-        log_info "Docker 模式會透過容器連接埠映射管理對外轉發；請同步確認雲端廠商後台安全組已放行 TCP ${port}。"
+    if [[ "${deploy_mode}" == "docker" && "${port}" != "80" ]]; then
         return 0
     fi
 
@@ -45,20 +36,43 @@ setup_firewall() {
             fi
             if command -v netfilter-persistent >/dev/null 2>&1; then
                 netfilter-persistent save >/dev/null 2>&1 || true
-                log_ok "已透過 iptables 放行 TCP ${port} 並透過 netfilter-persistent 持久化。"
+                log_ok "Allowed TCP ${port} via iptables (persisted)."
             else
-                log_ok "已透過 iptables 放行 TCP ${port}。"
-                log_warn "注意：未偵測到 UFW 或 netfilter-persistent，iptables 規則重開機後不會保留；請確認雲端後台安全組亦已放行 TCP ${port}。"
+                log_ok "Allowed TCP ${port} via iptables (please ensure cloud security group also allows TCP ${port})."
             fi
-        else
-            log_warn "系統未安裝 UFW 與 iptables，請直接於雲端主機後台安全組放行 TCP ${port}。"
         fi
+    fi
+}
+
+setup_firewall() {
+    local bind_addr="$1"
+    local port="$2"
+    local deploy_mode="${3:-native}"
+    local web_tls_mode="${4:-none}"
+
+    log_step "Configuring Host Firewall (${bind_addr}:${port})"
+
+    if [[ "${bind_addr}" == "127.0.0.1" && "${web_tls_mode}" != "domain" && "${web_tls_mode}" != "ip-cert" ]]; then
+        log_ok "Bound strictly to 127.0.0.1:${port}; no external firewall ports opened."
+        return 0
+    fi
+
+    open_single_tcp_port "${port}" "${deploy_mode}"
+
+    # Caddy ACME HTTP-01 challenge requires TCP 80 for domain and public IP certificates
+    if [[ "${web_tls_mode}" == "domain" || "${web_tls_mode}" == "ip-cert" ]]; then
+        open_single_tcp_port "80" "native"
+        log_info "TCP 80 opened for Caddy ACME certificate issuance & renewal."
+    fi
+
+    if [[ "${deploy_mode}" == "docker" ]]; then
+        log_info "Ensure your cloud provider firewall / security group allows TCP ${port}."
     fi
 }
 
 cleanup_firewall_port() {
     local port="$1"
-    if [[ -z "${port}" ]]; then
+    if [[ -z "${port}" || "${port}" == "80" ]]; then
         return 0
     fi
 

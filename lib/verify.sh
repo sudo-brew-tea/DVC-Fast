@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # DVC-Fast Library: verify.sh
-# Post-deployment self-checks (service state, exact bind address/port,
+# Post-deployment self-checks (socket binding, service/container/Caddy health,
 # native Firefox check) and connection instructions summary.
 # ==============================================================================
 
@@ -26,66 +26,88 @@ verify_listen_socket() {
     done
 
     if [[ -z "${listen_addr}" ]]; then
-        log_err "[自檢失敗] 連接埠 ${expected_port} 未處於監聽狀態！"
+        log_err "[Self-Check Failed] Port ${expected_port} is not listening!"
         return 1
     fi
 
-    # Verify localhost binding didn't accidentally expose publicly
+    # Verify localhost binding did not accidentally expose publicly
     if [[ "${expected_bind}" == "127.0.0.1" ]] && [[ "${listen_addr}" != "127.0.0.1:${expected_port}" ]]; then
-        log_err "[安全自檢失敗] 預期僅綁定 127.0.0.1:${expected_port}，但實際監聽於 ${listen_addr}！"
+        log_err "[Security Check Failed] Expected 127.0.0.1:${expected_port}, but actually listening on ${listen_addr}!"
         return 1
     fi
 
-    log_ok "[自檢 1/3] 服務已正常監聽於 ${listen_addr}"
+    log_ok "[Check 1/3] Service is listening on ${listen_addr}"
     return 0
 }
 
 verify_deployment() {
-    log_step "執行部署結果自檢"
+    log_step "Running Post-Deployment Self-Check"
     sleep 2
 
-    # 1. Verify listening socket & bind address
-    if ! verify_listen_socket "${BIND_ADDR}" "${PORT}"; then
+    local check_bind="${BIND_ADDR}"
+    if [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE:-none}" == "domain" || "${WEB_TLS_MODE:-none}" == "ip-cert" ) ]]; then
+        check_bind="0.0.0.0"
+    fi
+
+    # 1. Verify listening socket and bind address
+    if ! verify_listen_socket "${check_bind}" "${PORT}"; then
         if [[ "${DEPLOY_MODE}" == "docker" ]]; then
-            log_err "請執行 docker logs dvc-fast --tail 40 排查原因。"
+            log_err "Inspect logs via: docker logs ${CONTAINER_NAME:-dvc-fast} --tail 40"
         else
-            log_err "請執行 dvc-fast logs 排查服務日誌。"
+            log_err "Inspect logs via: sudo DVC-Fast logs"
         fi
         return 1
     fi
 
-    # 2. Verify backend service health
+    # 2. Verify backend service / container / Caddy health
     if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+        local cname="${CONTAINER_NAME:-dvc-fast}"
         local running_state
-        running_state="$(docker inspect -f '{{.State.Running}}' dvc-fast 2>/dev/null || echo false)"
+        running_state="$(docker inspect -f '{{.State.Running}}' "${cname}" 2>/dev/null || echo false)"
         if [[ "${running_state}" != "true" ]]; then
-            log_err "[自檢 2/3] Docker 容器 dvc-fast 未處於運行狀態！"
+            log_err "[Check 2/3] Docker container ${cname} is not running!"
             return 1
         fi
-        log_ok "[自檢 2/3] Docker 容器 dvc-fast 運行正常"
+        if [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE:-none}" == "domain" || "${WEB_TLS_MODE:-none}" == "ip-cert" ) ]]; then
+            if ! systemctl is-active --quiet caddy; then
+                log_err "[Check 2/3] Caddy HTTPS service is not running!"
+                return 1
+            fi
+            log_ok "[Check 2/3] Container ${cname} and Caddy HTTPS proxy are running"
+        else
+            log_ok "[Check 2/3] Docker container ${cname} is running"
+        fi
     else
         case "${CONN_MODE}" in
             xrdp)
                 if systemctl is-active --quiet xrdp && systemctl is-active --quiet xrdp-sesman; then
-                    log_ok "[自檢 2/3] xrdp 與 xrdp-sesman 服務均正常運行"
+                    log_ok "[Check 2/3] xrdp and xrdp-sesman are active"
                 else
-                    log_err "[自檢 2/3] xrdp 或 xrdp-sesman 服務未啟動！"
+                    log_err "[Check 2/3] xrdp or xrdp-sesman is not active!"
                     return 1
                 fi
                 ;;
             vnc)
                 if systemctl is-active --quiet dvc-vnc.service; then
-                    log_ok "[自檢 2/3] dvc-vnc.service (TigerVNC) 正常運行"
+                    log_ok "[Check 2/3] dvc-vnc.service (TigerVNC) is active"
                 else
-                    log_err "[自檢 2/3] dvc-vnc.service 未啟動！"
+                    log_err "[Check 2/3] dvc-vnc.service is not active!"
                     return 1
                 fi
                 ;;
             web)
                 if systemctl is-active --quiet dvc-vnc.service && systemctl is-active --quiet dvc-novnc.service; then
-                    log_ok "[自檢 2/3] dvc-vnc 與 dvc-novnc (noVNC) 服務均正常運行"
+                    if [[ "${WEB_TLS_MODE:-none}" == "domain" || "${WEB_TLS_MODE:-none}" == "ip-cert" ]]; then
+                        if ! systemctl is-active --quiet caddy; then
+                            log_err "[Check 2/3] Caddy HTTPS service is not active!"
+                            return 1
+                        fi
+                        log_ok "[Check 2/3] dvc-vnc, dvc-novnc, and Caddy HTTPS are all active"
+                    else
+                        log_ok "[Check 2/3] dvc-vnc and dvc-novnc (noVNC) are active"
+                    fi
                 else
-                    log_err "[自檢 2/3] dvc-vnc 或 dvc-novnc 服務未啟動！"
+                    log_err "[Check 2/3] dvc-vnc or dvc-novnc is not active!"
                     return 1
                 fi
                 ;;
@@ -95,24 +117,41 @@ verify_deployment() {
     # 3. Verify native .deb Firefox (not Snap)
     if [[ "${INSTALL_FIREFOX}" == "true" ]]; then
         if [[ "${DEPLOY_MODE}" == "docker" ]]; then
-            if docker exec dvc-fast bash -c 'command -v firefox >/dev/null 2>&1 || command -v firefox-esr >/dev/null 2>&1'; then
-                log_ok "[自檢 3/3] 容器內原生 .deb 版 Firefox 已就緒"
+            local cname="${CONTAINER_NAME:-dvc-fast}"
+            if docker exec "${cname}" bash -c 'command -v firefox >/dev/null 2>&1 || command -v firefox-esr >/dev/null 2>&1'; then
+                log_ok "[Check 3/3] Native .deb Firefox is ready inside ${cname}"
             else
-                log_warn "[自檢 3/3] 容器內未偵測到 Firefox，請檢查建置日誌。"
+                log_warn "[Check 3/3] Firefox binary not detected inside ${cname}."
             fi
         else
             if (dpkg -s firefox >/dev/null 2>&1 || dpkg -s firefox-esr >/dev/null 2>&1) \
                 && ! (command -v snap >/dev/null 2>&1 && snap list firefox >/dev/null 2>&1); then
-                log_ok "[自檢 3/3] 已確認安裝原生 .deb 版 Firefox（非 Snap）"
+                log_ok "[Check 3/3] Native .deb Firefox verified (non-Snap)"
             else
-                log_warn "[自檢 3/3] Firefox 套件狀態異常，請執行 dpkg -s firefox 確認。"
+                log_warn "[Check 3/3] Firefox package state unexpected; check with dpkg -s firefox."
             fi
         fi
     else
-        log_ok "[自檢 3/3] 已依設定略過 Firefox 安裝"
+        log_ok "[Check 3/3] Firefox installation skipped by user config"
     fi
 
     return 0
+}
+
+format_web_url() {
+    local host="$1"
+    local url_port="$2"
+    local tls_mode="$3"
+    local scheme="http"
+    [[ "${tls_mode}" != "none" ]] && scheme="https"
+
+    if [[ "${scheme}" == "https" && "${url_port}" -eq 443 ]]; then
+        printf "https://%s/" "${host}"
+    elif [[ "${scheme}" == "http" && "${url_port}" -eq 80 ]]; then
+        printf "http://%s/" "${host}"
+    else
+        printf "%s://%s:%s/" "${scheme}" "${host}" "${url_port}"
+    fi
 }
 
 print_connection_info() {
@@ -120,63 +159,68 @@ print_connection_info() {
     local pub_ip
     pub_ip="$(get_public_ip)"
 
-    local web_scheme="http"
-    [[ "${WEB_TLS:-false}" == "true" ]] && web_scheme="https"
+    sync_web_tls_vars
 
     printf "\n%b================================================================%b\n" "${C_GREEN}" "${C_NC}"
-    printf "%b DVC-Fast 部署完成！遠端連線資訊如下：%b\n" "${C_BOLD}${C_GREEN}" "${C_NC}"
+    printf "%b DVC-Fast Connection Details%b\n" "${C_BOLD}${C_GREEN}" "${C_NC}"
     printf "%b================================================================%b\n" "${C_GREEN}" "${C_NC}"
-    printf "  部署模式 / UI  : %b%s / %s%b\n" "${C_YELLOW}" "${DEPLOY_MODE}" "${DESKTOP_UI}" "${C_NC}"
-    printf "  連線協定       : %b%s%b\n" "${C_YELLOW}" "${CONN_MODE}" "${C_NC}"
+    printf "  Mode / Instance : %b%s / %s%b\n" "${C_YELLOW}" "${DEPLOY_MODE}" "${INSTANCE_NAME:-native}" "${C_NC}"
+    printf "  Desktop UI      : %b%s%b\n" "${C_YELLOW}" "${DESKTOP_UI}" "${C_NC}"
+    printf "  Protocol        : %b%s%b" "${C_YELLOW}" "${CONN_MODE}" "${C_NC}"
+    if [[ "${CONN_MODE}" == "web" ]]; then
+        printf " (TLS: %s)" "${WEB_TLS_MODE}"
+    fi
+    printf "\n"
 
-    if [[ "${BIND_ADDR}" == "127.0.0.1" ]]; then
+    if [[ "${CONN_MODE}" == "web" && ( "${WEB_TLS_MODE}" == "domain" || "${WEB_TLS_MODE}" == "ip-cert" ) ]]; then
+        local url
+        url="$(format_web_url "${WEB_DOMAIN}" "${PORT}" "${WEB_TLS_MODE}")"
+        printf "  Web Desktop URL : %b%s%b\n" "${C_YELLOW}" "${url}" "${C_NC}"
+        printf "  Certificate     : %bCaddy Auto ACME (%s)%b\n" "${C_CYAN}" "${WEB_TLS_MODE}" "${C_NC}"
+    elif [[ "${BIND_ADDR}" == "127.0.0.1" ]]; then
         local local_fwd_port="13389"
         [[ "${CONN_MODE}" == "vnc" ]] && local_fwd_port="15901"
         [[ "${CONN_MODE}" == "web" ]] && local_fwd_port="16080"
 
-        printf "  安全模式       : %b純本機監聽（需先在本機建立 SSH 通道）%b\n" "${C_YELLOW}" "${C_NC}"
-        printf "  本機建立通道   : %bssh -N -L %s:127.0.0.1:%s root@%s -p <SSH埠>%b\n" \
+        printf "  Security Mode   : %bLocalhost Only (SSH Tunnel Required)%b\n" "${C_YELLOW}" "${C_NC}"
+        printf "  SSH Tunnel Cmd  : %bssh -N -L %s:127.0.0.1:%s root@%s -p <SSH_PORT>%b\n" \
             "${C_CYAN}" "${local_fwd_port}" "${PORT}" "${pub_ip}" "${C_NC}"
         case "${CONN_MODE}" in
-            xrdp)
-                printf "  遠端桌面位址   : %b127.0.0.1:%s%b (Session: Xorg)\n" "${C_YELLOW}" "${local_fwd_port}" "${C_NC}"
-                ;;
-            vnc)
-                printf "  VNC 連線位址   : %b127.0.0.1:%s%b\n" "${C_YELLOW}" "${local_fwd_port}" "${C_NC}"
-                ;;
+            xrdp) printf "  RDP Address     : %b127.0.0.1:%s%b (Session: Xorg)\n" "${C_YELLOW}" "${local_fwd_port}" "${C_NC}" ;;
+            vnc)  printf "  VNC Address     : %b127.0.0.1:%s%b\n" "${C_YELLOW}" "${local_fwd_port}" "${C_NC}" ;;
             web)
-                printf "  瀏覽器開啟網址 : %b%s://127.0.0.1:%s/%b\n" "${C_YELLOW}" "${web_scheme}" "${local_fwd_port}" "${C_NC}"
+                local url
+                url="$(format_web_url "127.0.0.1" "${local_fwd_port}" "${WEB_TLS_MODE}")"
+                printf "  Web Desktop URL : %b%s%b\n" "${C_YELLOW}" "${url}" "${C_NC}"
                 ;;
         esac
     else
         case "${CONN_MODE}" in
-            xrdp)
-                printf "  遠端桌面位址   : %b%s:%s%b (Session: Xorg)\n" "${C_YELLOW}" "${pub_ip}" "${PORT}" "${C_NC}"
-                ;;
-            vnc)
-                printf "  VNC 連線位址   : %b%s:%s%b\n" "${C_YELLOW}" "${pub_ip}" "${PORT}" "${C_NC}"
-                ;;
+            xrdp) printf "  RDP Address     : %b%s:%s%b (Session: Xorg)\n" "${C_YELLOW}" "${pub_ip}" "${PORT}" "${C_NC}" ;;
+            vnc)  printf "  VNC Address     : %b%s:%s%b\n" "${C_YELLOW}" "${pub_ip}" "${PORT}" "${C_NC}" ;;
             web)
-                printf "  瀏覽器開啟網址 : %b%s://%s:%s/%b\n" "${C_YELLOW}" "${web_scheme}" "${pub_ip}" "${PORT}" "${C_NC}"
+                local url
+                url="$(format_web_url "${pub_ip}" "${PORT}" "${WEB_TLS_MODE}")"
+                printf "  Web Desktop URL : %b%s%b\n" "${C_YELLOW}" "${url}" "${C_NC}"
                 ;;
         esac
     fi
 
-    printf "  使用者名稱     : %b%s%b\n" "${C_YELLOW}" "${RDP_USER}" "${C_NC}"
+    printf "  Username        : %b%s%b\n" "${C_YELLOW}" "${RDP_USER}" "${C_NC}"
     if [[ -n "${show_pass}" ]]; then
-        printf "  登入密碼       : %b%s%b\n" "${C_YELLOW}" "${show_pass}" "${C_NC}"
+        printf "  Password        : %b%s%b\n" "${C_YELLOW}" "${show_pass}" "${C_NC}"
         if [[ "${CONN_MODE}" == "vnc" || "${CONN_MODE}" == "web" ]] && (( ${#show_pass} > 8 )); then
-            printf "  %b[提示] VNC 協定驗證僅使用密碼前 8 碼：%s%b\n" "${C_YELLOW}" "${show_pass:0:8}" "${C_NC}"
+            printf "  %b[Note] Standard VNC authenticates using the first 8 chars: %s%b\n" "${C_YELLOW}" "${show_pass:0:8}" "${C_NC}"
         fi
     else
-        printf "  登入密碼       : %b(已隱藏；如需重設請執行 sudo dvc-fast passwd)%b\n" "${C_DIM}" "${C_NC}"
+        printf "  Password        : %b(hidden; reset via sudo DVC-Fast passwd)%b\n" "${C_DIM}" "${C_NC}"
     fi
 
-    if [[ "${CONN_MODE}" == "web" && "${WEB_TLS:-false}" == "true" ]]; then
-        printf "  %b[提示] 首次開啟自簽 HTTPS 頁面時，請於瀏覽器點選「進階 -> 繼續前往」。%b\n" "${C_DIM}" "${C_NC}"
+    if [[ "${CONN_MODE}" == "web" && "${WEB_TLS_MODE}" == "selfsigned" ]]; then
+        printf "  %b[Note] Self-signed HTTPS: accept the browser warning on first visit.%b\n" "${C_DIM}" "${C_NC}"
     fi
-    printf "  日常管理指令   : %bsudo dvc-fast%b\n" "${C_CYAN}" "${C_NC}"
-    printf "  記憶體狀態     :\n"
+    printf "  Control Panel   : %bsudo DVC-Fast%b (or sudo dvc-fast)\n" "${C_CYAN}" "${C_NC}"
+    printf "  Host Memory     :\n"
     free -h | sed 's/^/    /'
     printf "%b================================================================%b\n" "${C_GREEN}" "${C_NC}"
 }
